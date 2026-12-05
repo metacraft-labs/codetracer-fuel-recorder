@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def scratch_env():
-    """This process's environment without Git's repository variables.
+    """This process's environment without Git's repository variables, and
+    with Git's global and system configuration shut out.
 
     A Git hook inherits GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and friends from
     the git command that runs it, and the owning-lint hook runs this suite. With
@@ -26,10 +27,25 @@ def scratch_env():
     for that repository instead of the scratch one. Every subprocess this suite
     starts gets this environment, so the suite never writes to the repository
     it is run from and behaves the same from a hook, a linked worktree and a
-    plain shell. tools/install-canonical-hooks.py isolates its own private
-    generation the same way.
+    plain shell.
+
+    The scratch repositories must not read the invoking user's global or
+    system Git configuration either. A self-hosted runner whose global config
+    sets commit.gpgsign=true with a key it cannot use fails the fixture commit
+    ("gpg failed to sign the data"), and a global core.hooksPath would redirect
+    the installer's hooks out of the scratch repository. Stripping every GIT_*
+    variable also drops any GIT_CONFIG_GLOBAL / GIT_CONFIG_NOSYSTEM the caller
+    set, so both are set here unconditionally rather than carried over: a
+    caller's GIT_CONFIG_GLOBAL is that caller's configuration, just as
+    ~/.gitconfig is. No test in this suite depends on a global value; the
+    fixture commits pass their identity with `-c`.
+    tools/install-canonical-hooks.py isolates its own private generation the
+    same way (same three steps, same values).
     """
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
 
 
 class SelectedReproInstallation(unittest.TestCase):
@@ -42,8 +58,10 @@ class SelectedReproInstallation(unittest.TestCase):
             (root / ".pre-commit-config.yaml").write_text("repos:\n- repo: local\n  hooks:\n  - id: smoke\n    name: smoke\n    entry: /bin/sh -c 'touch canonical-smoke-ran'\n    language: system\n    always_run: true\n    pass_filenames: false\n")
             expected_root = root / "factory"
             subprocess.run(["git", "init", "--quiet", str(expected_root)], env=scratch_env(), check=True)
-            subprocess.run([repro, "hooks", "ensure", "--vcs", str(expected_root)], env=scratch_env(),
-                           check=True, capture_output=True)
+            subprocess.run(
+                [repro, "hooks", "ensure", "--vcs", str(expected_root)],
+                env=scratch_env(), check=True, capture_output=True,
+            )
             expected = {name: (expected_root / ".git/hooks" / name).read_bytes()
                         for name in ("pre-commit", "pre-commit.repro-managed", "pre-push", "pre-push.repro-managed")}
             for _ in range(2):
@@ -84,8 +102,10 @@ class SelectedReproInstallation(unittest.TestCase):
                     cwd=root, env=scratch_env(), text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for name in ("pre-commit", "pre-commit.repro-managed", "pre-push",
-                             "pre-push.repro-managed", "pre-commit.repro-local"):
+                for name in (
+                    "pre-commit", "pre-commit.repro-managed", "pre-push",
+                    "pre-push.repro-managed", "pre-commit.repro-local",
+                ):
                     target = root / ".git/hooks" / name
                     self.assertFalse(target.is_symlink(), name)
                     self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755, name)
@@ -97,8 +117,10 @@ class SelectedReproInstallation(unittest.TestCase):
             root = Path(directory)
             subprocess.run(["git", "init", "--quiet", str(root)], env=scratch_env(), check=True)
             (root / ".pre-commit-config.yaml").write_text("repos: []\n")
-            subprocess.run([repro, "hooks", "ensure", "--vcs", str(root)], env=scratch_env(),
-                           check=True, capture_output=True)
+            subprocess.run(
+                [repro, "hooks", "ensure", "--vcs", str(root)],
+                env=scratch_env(), check=True, capture_output=True,
+            )
             hooks = root / ".git/hooks"
             names = ("pre-commit", "pre-commit.repro-managed", "pre-push", "pre-push.repro-managed")
             # Repro honours this process's umask, so under umask 002 the fixture
@@ -134,12 +156,12 @@ class HookEnvironmentIsolation(unittest.TestCase):
     git 2.51 and prek 0.2.17:
 
     - git itself hands a hook GIT_DIR (the worktree's private Git directory)
-      and GIT_INDEX_FILE; `git init` then marks the main repository bare;
+        and GIT_INDEX_FILE; `git init` then marks the main repository bare;
     - prek drops GIT_DIR and passes GIT_INDEX_FILE on, so the scratch hook
-      the tests run reads the invoking worktree's index and fails
-      ("Failed to clean work tree");
+        the tests run reads the invoking worktree's index and fails
+        ("Failed to clean work tree");
     - with GIT_WORK_TREE as well, `git init` records core.worktree in the main
-      repository's config, the damage the recorded issue observed.
+        repository's config, the damage the recorded issue observed.
 
     Each shape must leave the main config and the worktree's index untouched
     and the class must pass.
@@ -158,10 +180,14 @@ class HookEnvironmentIsolation(unittest.TestCase):
                 linked = Path(directory) / "linked"
                 git = ["git", "-c", "user.name=t", "-c", "user.email=t@invalid"]
                 subprocess.run(git + ["init", "--quiet", str(main)], env=scratch_env(), check=True)
-                subprocess.run(git + ["-C", str(main), "commit", "--quiet", "--allow-empty", "-m", "base"],
-                               env=scratch_env(), check=True)
-                subprocess.run(git + ["-C", str(main), "worktree", "add", "--quiet", str(linked)],
-                               env=scratch_env(), check=True)
+                subprocess.run(
+                    git + ["-C", str(main), "commit", "--quiet", "--allow-empty", "-m", "base"],
+                    env=scratch_env(), check=True,
+                )
+                subprocess.run(
+                    git + ["-C", str(main), "worktree", "add", "--quiet", str(linked)],
+                    env=scratch_env(), check=True,
+                )
                 # A staged change stands in for the commit the hook is checking.
                 (linked / "staged").write_text("staged\n")
                 subprocess.run(git + ["-C", str(linked), "add", "staged"], env=scratch_env(), check=True)
@@ -173,14 +199,20 @@ class HookEnvironmentIsolation(unittest.TestCase):
                 hook_env = scratch_env()
                 hook_env.update({name: values[name] for name in names})
                 result = subprocess.run(
-                    [sys.executable, "-m", "unittest",
-                     "test_canonical_hook_installation.SelectedReproInstallation"],
+                    [
+                        sys.executable, "-m", "unittest",
+                        "test_canonical_hook_installation.SelectedReproInstallation",
+                    ],
                     cwd=Path(__file__).resolve().parent, env=hook_env, text=True, capture_output=True,
                 )
-                self.assertEqual((main / ".git/config").read_bytes(), config_before,
-                                 "the suite rewrote the invoking repository's config")
-                self.assertEqual(index.read_bytes(), index_before,
-                                 "the suite rewrote the invoking worktree's index")
+                self.assertEqual(
+                    (main / ".git/config").read_bytes(), config_before,
+                    "the suite rewrote the invoking repository's config",
+                )
+                self.assertEqual(
+                    index.read_bytes(), index_before,
+                    "the suite rewrote the invoking worktree's index",
+                )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
