@@ -30,6 +30,18 @@ import "../codetracer-trace-format-nim/build_writer_artifacts"
 package codetracer_fuel_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)
 
+  # CI clones these siblings beside the checkout (.github/sibling-repos and
+  # the `siblings:` lists in ci-windows-diy.yml and cross-repo-tests.yml),
+  # and the clone actions resolve each one from the committed lock, so the
+  # lock must pin them. No build edge declares them with `uses:`: they are
+  # pinned, not used.
+  pinned:
+    "codetracer"
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
+
   uses:
     # Rust toolchain — declared by version so the tarball-direct
     # provisioning entries in repro_dsl_stdlib/packages/cargo.nim /
