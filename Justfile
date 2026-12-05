@@ -44,6 +44,18 @@ verify-dev-shell-darwin:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# Build `ct-print` in the sibling codetracer-trace-format-nim checkout.
+# tests/test_tracer.rs and tests/test_source_level.rs read their recordings
+# back with it at the fixed path `../codetracer-trace-format-nim/ct-print`
+# (`ct-print.exe` on Windows), and fail when it is absent; Cargo builds only
+# the writer library. The sibling's `buildCtPrint` nimble task owns the
+# compile flags. The Windows DIY workflow runs this before `test-portable`;
+# on Linux and macOS, ci.yml builds ct-print in its "Build Nim trace writer
+# library" step, and `repro test` builds it through repro.nim's
+# `buildCtPrint` edge.
+build-ct-print:
+  cd ../codetracer-trace-format-nim && nimble buildCtPrint
+
 # The packaging checks are static checks of the files under packaging/, so
 # they run here, on every CI leg: the channels verified in source form, and
 # the test that keeps `verify-package` from reporting OK for a check it did
