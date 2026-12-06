@@ -23,12 +23,46 @@
 ##
 ## Fuel: tests compile Sway via the pinned forc 0.70.3.
 
+import os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
+# A bare `uses: "chocolatey"` does not load the package's definition: it
+# is not one of the stdlib's bundled selectors. Without this import Windows
+# tarball provisioning finds no realization for it, and path mode looks for
+# an executable named `chocolatey` rather than `choco`. Importing the module
+# gives it its declared pinned tarball (choco 2.4.3).
+import repro_dsl_stdlib/packages/chocolatey
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 package codetracer_fuel_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)
+
+  # CI clones these siblings beside the checkout (.github/sibling-repos and
+  # the `siblings:` lists in ci-windows-diy.yml and cross-repo-tests.yml),
+  # and the clone actions resolve each one from the committed lock, so the
+  # lock must pin them.
+  # - `codetracer-trace-format` and `codetracer-trace-format-nim`: the cargo
+  #   build compiles codetracer-trace-format's crates (the
+  #   ``codetracer_trace_writer_nim`` ``build.rs`` builds
+  #   codetracer-trace-format-nim's Nim library), and this recipe imports
+  #   that repo's ``build_writer_artifacts``. They are pinned rather than
+  #   declared with `uses:`, because `uses:` would bring
+  #   codetracer-trace-format-nim's own recipe into this recipe's solve, and
+  #   its Windows-only package constraints would then apply to this recipe's
+  #   lock.
+  # - `nim-stew` and `nim-results`: the ct-print edge below compiles the
+  #   trace-format-nim package's nimble ``requires`` from these checkouts.
+  # - `codetracer`, `codetracer-vscode-extension` and
+  #   `nix-blockchain-development`: only CI jobs outside this recipe's graph
+  #   read them.
+  pinned:
+    "codetracer"
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
 
   uses:
     # Rust toolchain — declared by version so the tarball-direct
@@ -190,13 +224,22 @@ package codetracer_fuel_recorder:
     # ``tests/test_source_level.rs`` decodes every recording through the
     # sibling's ``ct-print`` and fails when it is absent, so the run depends
     # on the edge that builds it rather than on a binary some earlier build
-    # happened to leave in the sibling checkout. The decoder edge runs after
-    # the test build: that build's ``codetracer_trace_writer_nim``
-    # ``build.rs`` is what installs the sibling's nimble ``requires``
-    # (``results``, ``stew``) into the nimble path ``buildCtPrint``'s compile
-    # resolves them from (its doc comment asks a recorder to pass that edge
-    # here).
-    let decoderBuild = buildCtPrint(nimRoot, after = @[testsBuild.action])
+    # happened to leave in the sibling checkout.
+    #
+    # ct-print imports the trace-format-nim package's nimble ``requires``
+    # (``stew``, ``results``). They are compiled from the nim-stew and
+    # nim-results checkouts the ``pinned:`` block pins, passed here as
+    # ``nimDependencyDirs``, and from nowhere else: ``buildCtPrint`` passes
+    # ``--noNimblePath`` with these directories, and Reprobuild compiles Nim
+    # on a scratch HOME, so the ``~/.nimble`` the cargo build's ``build.rs``
+    # populates is never visible to this edge. That is also why the edge is
+    # not ordered after the cargo test build.
+    const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+    var nimDependencyDirs: seq[string] = @[]
+    for dependencyRoot in nimDependencyRoots:
+      nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+    let decoderBuild = buildCtPrint(nimRoot,
+                                    nimDependencyDirs = nimDependencyDirs)
     let decoderBinary = ctPrintPath(nimRoot)
 
     let testsRun = cargo.test(

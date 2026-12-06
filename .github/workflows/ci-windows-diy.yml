@@ -9,10 +9,12 @@ name: CI (windows-diy)
 # (Migration story) for the rollout shape.
 #
 # The Windows DIY path is the developer-facing contract on Windows
-# (`. .\env.ps1; just test`), so this workflow exists to catch
-# Windows-only regressions that the Linux `nix` job can't surface
-# and that the reprobuild path could silently hide under its own
-# tool-provisioning code.
+# (`. .\env.ps1; just build; just build-ct-print; just test-portable`;
+# see the step comments for why ct-print is built and why not
+# `just test`), so this workflow exists to catch Windows-only
+# regressions that the Linux `nix` job can't surface and that the
+# reprobuild path could silently hide under its own tool-provisioning
+# code.
 
 on:
   push:
@@ -59,15 +61,29 @@ jobs:
           env-flavor: windows-diy
           gh-token: ${{ steps.app-token.outputs.token }}
           siblings: |
-            codetracer=ffb8b8d9eec4408f3eab44a13ee31c0f3eb2ba93
+            codetracer
             codetracer-trace-format
             codetracer-trace-format-nim
 
       - name: just build
         run: dev-exec just build
 
-      - name: just test
-        run: dev-exec just test
+      - name: Build ct-print
+        # tests/test_tracer.rs and test_source_level.rs decode their
+        # recordings with ../codetracer-trace-format-nim/ct-print.exe and
+        # fail when it is absent. Nothing else on this lane builds it: Cargo
+        # compiles only the writer library. It follows `just build` because
+        # the writer's build script runs `nimble install --depsOnly`, which
+        # installs the Nim packages ct-print imports (stew, results). See
+        # the `build-ct-print` recipe.
+        run: dev-exec just build-ct-print
+
+      - name: just test-portable
+        # This lane runs `test-portable`: `test` minus the recipes that need
+        # POSIX-only tooling, each named with its reason in the Justfile
+        # (`test-hook-installer`). Those run on the Linux and macOS lanes
+        # of ci.yml.
+        run: dev-exec just test-portable
 
       - name: Upload logs on failure
         if: failure()
