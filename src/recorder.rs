@@ -1535,7 +1535,8 @@ pub(crate) fn emit_receipt_special_event(writer: &mut dyn TraceWriter, receipt: 
             data,
             ..
         } => {
-            // Inline up to 64 bytes of payload as hex; fall back to digest
+            // Inline up to 64 bytes of payload as hex (plus decoded u64/bool
+            // summary for 8-byte/1-byte scalar logs); fall back to digest
             // if the FuelVM did not preserve the data buffer.  Keeping the
             // payload short bounds the .ct container size for log-heavy
             // traces.
@@ -1543,7 +1544,12 @@ pub(crate) fn emit_receipt_special_event(writer: &mut dyn TraceWriter, receipt: 
                 Some(bytes) if !bytes.is_empty() => {
                     let n = bytes.len().min(64);
                     let hex: String = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
-                    if bytes.len() > n {
+                    if bytes.len() == 8 {
+                        let arr: [u8; 8] = bytes.as_slice().try_into().unwrap();
+                        format!("data=0x{hex} u64={}", u64::from_be_bytes(arr))
+                    } else if bytes.len() == 1 {
+                        format!("data=0x{hex} bool={}", bytes[0] != 0)
+                    } else if bytes.len() > n {
                         format!("data=0x{hex}... ({} bytes)", bytes.len())
                     } else {
                         format!("data=0x{hex}")
@@ -1750,5 +1756,74 @@ fn emit_storage_opcode_event(writer: &mut dyn TraceWriter, instr: &Instruction, 
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codetracer_trace_types::TraceLowLevelEvent;
+    use fuel_types::{Bytes32, ContractId};
+
+    #[test]
+    fn emit_receipt_log_data_decodes_u64_and_bool_while_preserving_evm_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events_path = dir.path().join("trace.bin");
+        let mut writer = create_trace_writer("test.sw", &[], TraceEventsFileFormat::Ctfs);
+        TraceWriter::begin_writing_trace_events(&mut *writer, &events_path).expect("begin");
+        TraceWriter::start(&mut *writer, Path::new("test.sw"), Line(1));
+
+        let u64_receipt = Receipt::LogData {
+            id: ContractId::zeroed(),
+            ra: 0,
+            rb: 1,
+            ptr: 0,
+            len: 8,
+            digest: Bytes32::zeroed(),
+            pc: 0x10,
+            is: 0,
+            data: Some(42u64.to_be_bytes().to_vec()),
+        };
+        let bool_receipt = Receipt::LogData {
+            id: ContractId::zeroed(),
+            ra: 0,
+            rb: 2,
+            ptr: 0,
+            len: 1,
+            digest: Bytes32::zeroed(),
+            pc: 0x14,
+            is: 0,
+            data: Some(vec![1u8]),
+        };
+        emit_receipt_special_event(&mut *writer, &u64_receipt);
+        emit_receipt_special_event(&mut *writer, &bool_receipt);
+
+        TraceWriter::register_return(&mut *writer, NONE_VALUE);
+        TraceWriter::finish_writing_trace_events(&mut *writer).expect("finish");
+        writer.close().expect("close");
+
+        let ct = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "ct"))
+            .expect(".ct container");
+        let events =
+            codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs(&ct).expect("decode");
+        let log_events: Vec<&str> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                TraceLowLevelEvent::Event(r)
+                    if r.kind == EventLogKind::EvmEvent
+                        && r.metadata.starts_with("FuelLogData:") =>
+                {
+                    Some(r.content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(log_events.len(), 2);
+        assert!(log_events[0].contains("data=0x000000000000002a u64=42"));
+        assert!(log_events[1].contains("data=0x01 bool=true"));
     }
 }

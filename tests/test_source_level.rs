@@ -683,3 +683,39 @@ fn dwarf_debug_symbols_match_the_json_map_but_its_last_entry() {
         assert_eq!(dwarf, json, "{fixture}: DWARF and JSON source maps differ");
     }
 }
+
+/// Passing a `.sw` source file directly walks up to its enclosing `Forc.toml`,
+/// builds and records the project, hides stdlib internals, and records the
+/// canonical `.sw` path as `metadata.program`.
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn project_mode_accepts_sw_file_path_and_records_canonical_program() {
+    let p = Project::copy_of("trivial_chain_noinline");
+    let out_dir = tempfile::tempdir().expect("out_dir");
+    let output = Command::new(recorder_bin())
+        .arg("record")
+        .arg(p.main_sw())
+        .arg("--out-dir")
+        .arg(out_dir.path())
+        .output()
+        .expect("run recorder on .sw path");
+    assert_success(&output, "record <project>/src/main.sw");
+
+    let doc = ct_print(&ct_file_in(out_dir.path()));
+    let expected_program = p.main_sw().canonicalize().expect("canonical main.sw");
+    assert_eq!(
+        doc["metadata"]["program"].as_str(),
+        Some(expected_program.to_string_lossy().as_ref()),
+        "metadata.program should be canonical main.sw path"
+    );
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !paths.iter().any(|p| p.contains("/.forc/registry/std-")),
+        "stdlib glue paths should be hidden from user trace: {paths:?}"
+    );
+}

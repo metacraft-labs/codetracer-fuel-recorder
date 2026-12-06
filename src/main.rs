@@ -265,9 +265,27 @@ fn record(args: RecordArgs) -> Result<()> {
         .project_dir
         .ok_or_else(|| eyre::eyre!("either PROJECT_DIR or --bytecode must be provided"))?;
 
-    let project_dir = project_dir_arg
+    let canonical_arg = project_dir_arg
         .canonicalize()
         .with_context(|| format!("project directory not found: {}", project_dir_arg.display()))?;
+
+    // If given a .sw file (e.g. from `ct record path/to/src/main.sw`), walk up
+    // to the enclosing Sway project directory containing `Forc.toml`.
+    let project_dir = if canonical_arg.is_file() {
+        canonical_arg
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join("Forc.toml").is_file())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "no Forc.toml found in any parent of: {}",
+                    canonical_arg.display()
+                )
+            })?
+    } else {
+        canonical_arg
+    };
 
     let forc_toml = project_dir.join("Forc.toml");
     if !forc_toml.exists() {
@@ -322,8 +340,8 @@ fn load_abi(path: &Path) -> Result<AbiSchema> {
 /// Run `forc build` for `project_dir`, placing the artefacts in `out_dir`.
 fn forc_build(project_dir: &Path, out_dir: &Path) -> Result<()> {
     eprintln!("Building {} with forc", project_dir.display());
-    let output = std::process::Command::new("forc")
-        .arg("build")
+    let mut cmd = std::process::Command::new("forc");
+    cmd.arg("build")
         .arg("--path")
         .arg(project_dir)
         .arg("--output-directory")
@@ -331,16 +349,18 @@ fn forc_build(project_dir: &Path, out_dir: &Path) -> Result<()> {
         // The JSON source map is complete; forc's default DWARF form drops
         // its last entry.
         .arg("--output-debug")
-        .arg(out_dir.join("debug_symbols.json"))
-        .output()
-        .map_err(|e| {
-            eyre::eyre!(
-                "recording a Sway project needs `forc` (the Sway toolchain, 0.70.x) on PATH \
+        .arg(out_dir.join("debug_symbols.json"));
+    if project_dir.join("Forc.lock").is_file() {
+        cmd.arg("--offline");
+    }
+    let output = cmd.output().map_err(|e| {
+        eyre::eyre!(
+            "recording a Sway project needs `forc` (the Sway toolchain, 0.70.x) on PATH \
                  to build {}: {e}. Install forc, or build the project yourself and record \
                  the result with --bytecode <project>/out/debug/<name>.bin",
-                project_dir.display()
-            )
-        })?;
+            project_dir.display()
+        )
+    })?;
     if !output.status.success() {
         return Err(eyre::eyre!(
             "forc build failed for {} ({}):\n{}{}",
