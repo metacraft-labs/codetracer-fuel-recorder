@@ -28,9 +28,10 @@ use eyre::{Context, Result, eyre};
 use fuel_asm::{Instruction, RawInstruction, RegId};
 use fuel_tx::Receipt;
 
+use crate::abi_decoder::{AbiValue, decode_value, decode_value_prefix};
 use crate::debug_info::{ForcDebugInfo, SourceLoc};
 use crate::interpreter::FuelInterpreter;
-use crate::recorder::{FuelRecorder, emit_receipt_special_event};
+use crate::recorder::{FuelRecorder, emit_receipt_special_event, emit_typed_log_data_event};
 
 /// FuelVM ABI registers emitted by `forc 0.70.x`:
 /// - `$$arg0..$$arg5` = registers 58 down to 53
@@ -40,18 +41,99 @@ const REG_ARG0: usize = 58;
 const MAX_REG_ARGS: usize = 6;
 const REG_RETV: usize = 61;
 
+/// A value that fits a register: an unsigned integer of a given width, or
+/// a `bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    /// An integer, with its Sway type name (`u8` .. `u64`).
+    Int(&'static str),
+    Bool,
+}
+
+impl Scalar {
+    /// Bytes the value occupies in memory.
+    fn width(self) -> usize {
+        match self {
+            Scalar::Int("u8") | Scalar::Bool => 1,
+            Scalar::Int("u16") => 2,
+            Scalar::Int("u32") => 4,
+            Scalar::Int(_) => 8,
+        }
+    }
+}
+
+/// The scalar a Sway type spelling denotes, if any. A generic type
+/// parameter of the function counts as a u64-wide register value.
+fn scalar_type(ty: &str, generics: &[String]) -> Option<Scalar> {
+    match ty.trim() {
+        "u8" => Some(Scalar::Int("u8")),
+        "u16" => Some(Scalar::Int("u16")),
+        "u32" => Some(Scalar::Int("u32")),
+        "u64" => Some(Scalar::Int("u64")),
+        "bool" => Some(Scalar::Bool),
+        t if generics.iter().any(|g| g == t) => Some(Scalar::Int("u64")),
+        _ => None,
+    }
+}
+
+/// How a parameter's register is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParamKind {
+    /// The register holds the value.
+    Value(Scalar),
+    /// The register holds the address of a scalar (`&T` / `&mut T`).
+    Ref {
+        mutable: bool,
+        target: Scalar,
+        type_name: String,
+    },
+}
+
+fn param_kind(ty: &str, generics: &[String]) -> Option<ParamKind> {
+    let ty = ty.trim();
+    if let Some(rest) = ty.strip_prefix('&') {
+        let rest = rest.trim_start();
+        let (mutable, target) = match rest.strip_prefix("mut ") {
+            Some(t) => (true, t),
+            None => (false, rest),
+        };
+        return Some(ParamKind::Ref {
+            mutable,
+            target: scalar_type(target, generics)?,
+            type_name: ty.to_string(),
+        });
+    }
+    scalar_type(ty, generics).map(ParamKind::Value)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReturnKind {
     Unit,
-    U64,
-    Bool,
+    /// A value returned in `$$retv`.
+    Scalar(Scalar),
+    /// A value returned through memory (structs, `b256`, ...): `$$retv`
+    /// holds its address, not the value.
+    Other,
 }
 
 #[derive(Debug, Clone)]
 struct FunctionInfo {
     name: String,
-    params: Vec<(String, bool)>,
+    /// Parameters in register order; `None` for one whose value the
+    /// register does not hold (a struct passed by address, ...).
+    params: Vec<(String, Option<ParamKind>)>,
     return_kind: ReturnKind,
+}
+
+/// A source local whose value lives at a known address in the frame.
+struct Local {
+    name: String,
+    addr: u64,
+    /// Bytes its slot occupies (a narrow integer may fill a whole word).
+    width: usize,
+    scalar: Scalar,
+    /// The bytes last reported for it.
+    last: Vec<u8>,
 }
 
 /// An open source-level call frame.
@@ -67,11 +149,82 @@ struct Frame {
     hidden: bool,
     /// Function parameters staged for emission on the first step inside the frame.
     pending_params: Vec<(String, ValueRecord)>,
+    /// Locals stored to memory so far, re-read on each later step of the
+    /// frame so a write through a reference shows up on the local itself.
+    locals: Vec<Local>,
+    /// The line of this frame's latest step while no log receipt has been
+    /// named from it yet: a `log(<name>)` line names one receipt at most.
+    log_line: Option<(PathBuf, u32)>,
+}
+
+impl Frame {
+    fn new(return_addr: u64, return_kind: ReturnKind, hidden: bool) -> Self {
+        Self {
+            return_addr,
+            last: None,
+            return_kind,
+            hidden,
+            pending_params: Vec::new(),
+            locals: Vec::new(),
+            log_line: None,
+        }
+    }
 }
 
 fn is_stdlib_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains("/.forc/registry/std-") || s.contains("\\.forc\\registry\\std-")
+}
+
+/// Identifier characters of a Sway name.
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The name of the `impl` block enclosing line `decl_idx` (0-based) of
+/// `lines`, qualified the way Rust prints it: `<Type as Trait>` for a trait
+/// impl, `Type` for an inherent one.
+fn enclosing_impl(lines: &[String], decl_idx: usize) -> Option<String> {
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut header: Option<String> = None;
+    for line in lines.iter().take(decl_idx) {
+        let code = line.split("//").next().unwrap_or("");
+        let t = code.trim_start();
+        if t.strip_prefix("impl")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || c == '<'))
+        {
+            header = Some(t.split('{').next().unwrap_or(t).trim().to_string());
+        }
+        for c in code.chars() {
+            match c {
+                '{' => open.push(header.take()),
+                '}' => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+    let header = open.into_iter().rev().flatten().next()?;
+    let mut rest = header.strip_prefix("impl")?.trim_start();
+    // Skip the impl's own generic parameters: `impl<T> Trait for Type<T>`.
+    if rest.starts_with('<') {
+        let mut depth = 0;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            match c {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        })?;
+        rest = rest[end + 1..].trim_start();
+    }
+    let rest = rest.split(" where ").next().unwrap_or(rest).trim();
+    Some(match rest.split_once(" for ") {
+        Some((tr, ty)) => format!("<{} as {}>", ty.trim(), tr.trim()),
+        None => rest.to_string(),
+    })
 }
 
 /// Names functions and parses local assignment targets from Sway source files.
@@ -92,7 +245,9 @@ impl FunctionNames {
             .as_deref()
     }
 
-    /// Parse `[pub] fn <name>(param: Type, ...) [-> RetType]` starting at `loc`.
+    /// Parse `[pub] fn <name>[<generics>](param: Type, ...) [-> RetType]`
+    /// starting at `loc`. A function inside an `impl` block is named with
+    /// the impl: `<English as Greet>::greet`.
     fn declared_at(&mut self, loc: &SourceLoc) -> Option<FunctionInfo> {
         let lines = self.lines_for(&loc.path)?;
         let start_idx = (loc.line as usize).checked_sub(1)?;
@@ -112,7 +267,7 @@ impl FunctionNames {
         let name: String = words
             .next()?
             .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take_while(|c| is_ident_char(*c))
             .collect();
         if name.is_empty() {
             return None;
@@ -127,7 +282,24 @@ impl FunctionNames {
             sig.push(' ');
             sig.push_str(next_line.trim());
         }
-        let sig_before_brace = sig.split('{').next().unwrap_or(&sig);
+        let sig_before_brace = sig.split('{').next().unwrap_or(&sig).to_string();
+
+        // Generic parameters: `fn add<T, U>(`.
+        let after_name = sig_before_brace
+            .split_once(&format!("fn {name}"))
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("");
+        let generics: Vec<String> = match after_name.strip_prefix('<') {
+            Some(g) => g
+                .split('>')
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .map(|p| p.split(':').next().unwrap_or("").trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
 
         let mut params = Vec::new();
         if let (Some(open), Some(close)) = (sig_before_brace.find('('), sig_before_brace.find(')'))
@@ -145,29 +317,32 @@ impl FunctionNames {
                         .trim_start_matches("mut ")
                         .trim_start_matches("ref ")
                         .trim();
-                    let ptype = rhs.trim();
-                    if !pname.is_empty()
-                        && pname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        params.push((pname.to_string(), ptype == "bool"));
+                    if !pname.is_empty() && pname.chars().all(is_ident_char) {
+                        params.push((pname.to_string(), param_kind(rhs, &generics)));
                     }
+                } else if part == "self" || part == "mut self" || part == "ref mut self" {
+                    // `self` takes an argument register like any parameter.
+                    params.push(("self".to_string(), None));
                 }
             }
         }
 
-        let return_kind = if let Some((_, ret_part)) = sig_before_brace.split_once("->") {
-            let rt = ret_part.trim();
-            if rt == "bool" {
-                ReturnKind::Bool
-            } else if rt == "()" || rt.is_empty() {
-                ReturnKind::Unit
-            } else {
-                ReturnKind::U64
+        let return_kind = match sig_before_brace.split_once("->") {
+            Some((_, rt)) => {
+                let rt = rt.split(" where ").next().unwrap_or(rt).trim();
+                if rt == "()" || rt.is_empty() {
+                    ReturnKind::Unit
+                } else {
+                    scalar_type(rt, &generics).map_or(ReturnKind::Other, ReturnKind::Scalar)
+                }
             }
-        } else {
-            ReturnKind::Unit
+            None => ReturnKind::Unit,
         };
 
+        let name = match enclosing_impl(lines, start_idx) {
+            Some(owner) => format!("{owner}::{name}"),
+            None => name,
+        };
         Some(FunctionInfo {
             name,
             params,
@@ -253,6 +428,187 @@ impl FunctionNames {
         }
         None
     }
+
+    /// [`Self::assignment_target_at`], with the stored scalar's type: the
+    /// `let` annotation's width when it names one, else `u64` / `bool`.
+    fn assignment_scalar_at(&mut self, loc: &SourceLoc) -> Option<(String, Scalar)> {
+        let (name, is_bool) = self.assignment_target_at(loc)?;
+        if is_bool {
+            return Some((name, Scalar::Bool));
+        }
+        let lines = self.lines_for(&loc.path)?;
+        let line = lines.get((loc.line as usize).checked_sub(1)?)?;
+        let annotated = line
+            .split('=')
+            .next()
+            .and_then(|lhs| lhs.split_once(':'))
+            .and_then(|(_, ty)| scalar_type(ty, &[]));
+        Some((name, annotated.unwrap_or(Scalar::Int("u64"))))
+    }
+
+    /// The identifier passed to the one `log(<ident>)` call on `line`.
+    fn log_argument_at(&mut self, path: &Path, line: u32) -> Option<String> {
+        let lines = self.lines_for(path)?;
+        let text = lines.get((line as usize).checked_sub(1)?)?;
+        let code = text.split("//").next().unwrap_or("");
+        let mut found = None;
+        for (i, _) in code.match_indices("log(") {
+            if code[..i].chars().next_back().is_some_and(is_ident_char) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let arg = code[i + 4..].split(')').next()?.trim();
+            found = Some(arg.to_string());
+        }
+        found.filter(|a| {
+            !a.is_empty()
+                && a.chars().all(is_ident_char)
+                && !a.starts_with(|c: char| c.is_ascii_digit())
+        })
+    }
+}
+
+/// Interns the trace types of decoded values.
+struct ValueTypes {
+    u8: codetracer_trace_types::TypeId,
+}
+
+impl ValueTypes {
+    fn new(writer: &mut NimTraceWriter) -> Self {
+        Self {
+            u8: TraceWriter::ensure_type_id(writer, TypeKind::Int, "u8"),
+        }
+    }
+
+    fn scalar(&self, writer: &mut NimTraceWriter, scalar: Scalar, raw: u64) -> ValueRecord {
+        match scalar {
+            Scalar::Bool => ValueRecord::Bool {
+                b: raw != 0,
+                type_id: TraceWriter::ensure_type_id(writer, TypeKind::Bool, "bool"),
+            },
+            Scalar::Int(name) => ValueRecord::Int {
+                i: raw as i64,
+                type_id: TraceWriter::ensure_type_id(writer, TypeKind::Int, name),
+            },
+        }
+    }
+
+    /// A scalar of `scalar`'s width read from big-endian memory bytes.
+    fn scalar_from_bytes(
+        &self,
+        writer: &mut NimTraceWriter,
+        scalar: Scalar,
+        bytes: &[u8],
+    ) -> ValueRecord {
+        let raw = bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+        self.scalar(writer, scalar, raw)
+    }
+
+    fn bytes(&self, bytes: &[u8]) -> Vec<ValueRecord> {
+        bytes
+            .iter()
+            .map(|b| ValueRecord::Int {
+                i: i64::from(*b),
+                type_id: self.u8,
+            })
+            .collect()
+    }
+
+    /// The trace value of a decoded ABI value: structs, enums and tuples
+    /// keep their shape; arrays, `Vec`s, `b256` and `Bytes` are sequences
+    /// (only `Bytes` a slice); integers carry their width as their type.
+    fn abi(&self, writer: &mut NimTraceWriter, value: &AbiValue) -> ValueRecord {
+        fn ty(
+            writer: &mut NimTraceWriter,
+            kind: TypeKind,
+            name: &str,
+        ) -> codetracer_trace_types::TypeId {
+            TraceWriter::ensure_type_id(writer, kind, name)
+        }
+        match value {
+            AbiValue::Unit => ValueRecord::Tuple {
+                elements: Vec::new(),
+                type_id: ty(writer, TypeKind::Tuple, "()"),
+            },
+            AbiValue::Bool(b) => ValueRecord::Bool {
+                b: *b,
+                type_id: ty(writer, TypeKind::Bool, "bool"),
+            },
+            AbiValue::UInt { bits, value, wide } => {
+                let type_id = ty(writer, TypeKind::Int, &format!("u{bits}"));
+                match wide {
+                    None if *value <= i64::MAX as u64 => ValueRecord::Int {
+                        i: *value as i64,
+                        type_id,
+                    },
+                    _ => {
+                        let be = wide.clone().unwrap_or_else(|| value.to_be_bytes().to_vec());
+                        let first = be.iter().position(|b| *b != 0).unwrap_or(be.len());
+                        ValueRecord::BigInt {
+                            b: be[first..].to_vec(),
+                            negative: false,
+                            type_id,
+                        }
+                    }
+                }
+            }
+            AbiValue::B256(bytes) => ValueRecord::Sequence {
+                elements: self.bytes(bytes),
+                is_slice: false,
+                type_id: ty(writer, TypeKind::Array, "b256"),
+            },
+            AbiValue::Str(t, text) => ValueRecord::String {
+                text: text.clone(),
+                type_id: ty(writer, TypeKind::String, &t.name()),
+            },
+            AbiValue::Struct { ty: t, fields } => {
+                let type_id = ty(writer, TypeKind::Struct, &t.name());
+                ValueRecord::Struct {
+                    field_values: fields.iter().map(|(_, v)| self.abi(writer, v)).collect(),
+                    type_id,
+                }
+            }
+            AbiValue::Enum {
+                ty: t,
+                variant,
+                value,
+            } => {
+                let type_id = ty(writer, TypeKind::Variant, &t.name());
+                ValueRecord::Variant {
+                    discriminator: variant.clone(),
+                    contents: Box::new(self.abi(writer, value)),
+                    type_id,
+                }
+            }
+            AbiValue::Tuple(t, items) => {
+                let type_id = ty(writer, TypeKind::Tuple, &t.name());
+                ValueRecord::Tuple {
+                    elements: items.iter().map(|v| self.abi(writer, v)).collect(),
+                    type_id,
+                }
+            }
+            AbiValue::Array(t, items) | AbiValue::Vec(t, items) => {
+                let kind = if matches!(value, AbiValue::Array(..)) {
+                    TypeKind::Array
+                } else {
+                    TypeKind::Seq
+                };
+                let type_id = ty(writer, kind, &t.name());
+                ValueRecord::Sequence {
+                    elements: items.iter().map(|v| self.abi(writer, v)).collect(),
+                    is_slice: false,
+                    type_id,
+                }
+            }
+            AbiValue::Bytes(t, bytes) => ValueRecord::Sequence {
+                elements: self.bytes(bytes),
+                is_slice: true,
+                type_id: ty(writer, TypeKind::Slice, &t.name()),
+            },
+        }
+    }
 }
 
 impl FuelRecorder {
@@ -272,29 +628,39 @@ impl FuelRecorder {
             .map_err(|e| eyre!("{e}"))?;
         TraceWriter::start(&mut writer, &entry.path, Line(entry.line as i64));
 
-        let u64_type_id = TraceWriter::ensure_type_id(&mut writer, TypeKind::Int, "u64");
-        let bool_type_id = TraceWriter::ensure_type_id(&mut writer, TypeKind::Bool, "bool");
+        TraceWriter::ensure_type_id(&mut writer, TypeKind::Int, "u64");
+        TraceWriter::ensure_type_id(&mut writer, TypeKind::Bool, "bool");
+        let types = ValueTypes::new(&mut writer);
+
+        // `configurable` constants, read from the bytecode the program runs
+        // (where the SDKs write configured values).
+        let mut configurables: Vec<(String, AbiValue)> = self
+            .abi
+            .iter()
+            .flat_map(|abi| abi.configurables.iter())
+            .filter(|c| !c.indirect)
+            .filter_map(|c| {
+                let value = decode_value_prefix(&c.ty, bytecode.get(c.offset..)?)?;
+                Some((c.name.clone(), value))
+            })
+            .collect();
 
         let interp = FuelInterpreter::new(bytecode)?;
         let mut names = FunctionNames::default();
-        let mut frames: Vec<Frame> = vec![Frame {
-            // The top-level frame ends when the script does.
-            return_addr: u64::MAX,
-            last: Some((entry.path.clone(), entry.line)),
-            return_kind: ReturnKind::Unit,
-            hidden: false,
-            pending_params: Vec::new(),
-        }];
+        // The top-level frame ends when the script does.
+        let mut top = Frame::new(u64::MAX, ReturnKind::Unit, false);
+        top.last = Some((entry.path.clone(), entry.line));
+        let mut frames: Vec<Frame> = vec![top];
         // Return address of a call whose callee has not executed yet.
         let mut pending_call: Option<u64> = None;
         let mut prev_receipt_count = 0usize;
 
-        let outcome = interp.run(|step| {
+        let outcome = interp.run_with_memory(|step, memory| {
             let abs_pc = step.registers[RegId::PC.to_u8() as usize];
             let index = (step.pc / 4) as usize;
 
             for receipt in &step.receipts[prev_receipt_count..] {
-                emit_receipt_special_event(&mut writer, receipt);
+                self.emit_receipt(&mut writer, &types, &mut names, &mut frames, receipt);
             }
             prev_receipt_count = step.receipts.len();
 
@@ -305,15 +671,8 @@ impl FuelRecorder {
                 if !popped.hidden {
                     let ret_raw = step.registers[REG_RETV];
                     let ret_val = match popped.return_kind {
-                        ReturnKind::Unit => NONE_VALUE,
-                        ReturnKind::U64 => ValueRecord::Int {
-                            i: ret_raw as i64,
-                            type_id: u64_type_id,
-                        },
-                        ReturnKind::Bool => ValueRecord::Bool {
-                            b: ret_raw != 0,
-                            type_id: bool_type_id,
-                        },
+                        ReturnKind::Unit | ReturnKind::Other => NONE_VALUE,
+                        ReturnKind::Scalar(s) => types.scalar(&mut writer, s, ret_raw),
                     };
                     TraceWriter::register_return(&mut writer, ret_val);
                     if let Some(caller) = frames.last_mut() {
@@ -332,13 +691,7 @@ impl FuelRecorder {
                 let parent_hidden = frames.last().is_some_and(|f| f.hidden);
                 let callee_hidden = parent_hidden || loc.is_some_and(|l| is_stdlib_path(&l.path));
                 if callee_hidden {
-                    frames.push(Frame {
-                        return_addr,
-                        last: None,
-                        return_kind: ReturnKind::Unit,
-                        hidden: true,
-                        pending_params: Vec::new(),
-                    });
+                    frames.push(Frame::new(return_addr, ReturnKind::Unit, true));
                 } else {
                     let info = names.info_for(loc, index);
                     let (decl_path, decl_line) = match loc {
@@ -352,32 +705,41 @@ impl FuelRecorder {
                         Line(decl_line as i64),
                     );
                     let mut pending_params = Vec::new();
-                    for (k, (param_name, is_bool)) in
-                        info.params.iter().take(MAX_REG_ARGS).enumerate()
+                    for (k, (param_name, kind)) in info.params.iter().take(MAX_REG_ARGS).enumerate()
                     {
                         let raw = step.registers[REG_ARG0 - k];
-                        let val = if *is_bool {
-                            ValueRecord::Bool {
-                                b: raw != 0,
-                                type_id: bool_type_id,
-                            }
-                        } else {
-                            ValueRecord::Int {
-                                i: raw as i64,
-                                type_id: u64_type_id,
+                        let val = match kind {
+                            None => continue,
+                            Some(ParamKind::Value(s)) => types.scalar(&mut writer, *s, raw),
+                            Some(ParamKind::Ref {
+                                mutable,
+                                target,
+                                type_name,
+                            }) => {
+                                let Some(bytes) = memory(raw, target.width()) else {
+                                    continue;
+                                };
+                                let dereferenced =
+                                    types.scalar_from_bytes(&mut writer, *target, &bytes);
+                                ValueRecord::Reference {
+                                    dereferenced: Box::new(dereferenced),
+                                    address: raw,
+                                    mutable: *mutable,
+                                    type_id: TraceWriter::ensure_type_id(
+                                        &mut writer,
+                                        TypeKind::Pointer,
+                                        type_name,
+                                    ),
+                                }
                             }
                         };
                         writer.arg(param_name, val.clone());
                         pending_params.push((param_name.clone(), val));
                     }
                     TraceWriter::register_call(&mut writer, fn_id, vec![]);
-                    frames.push(Frame {
-                        return_addr,
-                        last: None,
-                        return_kind: info.return_kind,
-                        hidden: false,
-                        pending_params,
-                    });
+                    let mut frame = Frame::new(return_addr, info.return_kind, false);
+                    frame.pending_params = pending_params;
+                    frames.push(frame);
                 }
             }
 
@@ -410,6 +772,11 @@ impl FuelRecorder {
                 if frame.last.as_ref() != Some(&(loc.path.clone(), loc.line)) {
                     TraceWriter::register_step(&mut writer, &loc.path, Line(loc.line as i64));
                     frame.last = Some((loc.path.clone(), loc.line));
+                    frame.log_line = frame.last.clone();
+                    for (name, value) in configurables.drain(..) {
+                        let record = types.abi(&mut writer, &value);
+                        TraceWriter::register_variable_with_full_value(&mut writer, &name, record);
+                    }
                     if !frame.pending_params.is_empty() {
                         for (pname, pval) in frame.pending_params.drain(..) {
                             TraceWriter::register_variable_with_full_value(
@@ -419,37 +786,60 @@ impl FuelRecorder {
                             );
                         }
                     }
+                    // Locals written since their last report (through a
+                    // reference, by a callee) show their new value.
+                    for local in &mut frame.locals {
+                        if let Some(now) = memory(local.addr, local.width)
+                            && now != local.last
+                        {
+                            let value = types.scalar_from_bytes(&mut writer, local.scalar, &now);
+                            TraceWriter::register_variable_with_full_value(
+                                &mut writer,
+                                &local.name,
+                                value,
+                            );
+                            local.last = now;
+                        }
+                    }
                 }
 
                 // Capture live Sway local variable stores (`SW` for u64 / `SB` for bool)
                 // whose debug span matches the start of a `let` or assignment statement.
-                let store_val_reg: Option<usize> = match &step.instruction {
+                let store: Option<(usize, u64, usize)> = match &step.instruction {
                     Some(Instruction::SW(sw)) => {
-                        let (_base, val_reg, _imm) = sw.unpack();
-                        Some(val_reg.to_u8() as usize)
+                        let (base, val_reg, imm) = sw.unpack();
+                        let addr =
+                            step.registers[base.to_u8() as usize].wrapping_add(u64::from(imm) * 8);
+                        Some((val_reg.to_u8() as usize, addr, 8))
                     }
                     Some(Instruction::SB(sb)) => {
-                        let (_base, val_reg, _imm) = sb.unpack();
-                        Some(val_reg.to_u8() as usize)
+                        let (base, val_reg, imm) = sb.unpack();
+                        let addr =
+                            step.registers[base.to_u8() as usize].wrapping_add(u64::from(imm));
+                        Some((val_reg.to_u8() as usize, addr, 1))
                     }
                     _ => None,
                 };
-                if let Some(val_idx) = store_val_reg
-                    && let Some((var_name, is_bool)) = names.assignment_target_at(loc)
+                if let Some((val_idx, addr, width)) = store
+                    && let Some((var_name, scalar)) = names.assignment_scalar_at(loc)
                 {
                     let raw = step.registers[val_idx];
-                    let val = if is_bool {
-                        ValueRecord::Bool {
-                            b: raw != 0,
-                            type_id: bool_type_id,
-                        }
-                    } else {
-                        ValueRecord::Int {
-                            i: raw as i64,
-                            type_id: u64_type_id,
-                        }
-                    };
+                    let val = types.scalar(&mut writer, scalar, raw);
                     TraceWriter::register_variable_with_full_value(&mut writer, &var_name, val);
+                    // The stored bytes, as memory will hold them once the
+                    // store executes.
+                    let stored = raw.to_be_bytes()[8 - width..].to_vec();
+                    let local = Local {
+                        name: var_name,
+                        addr,
+                        width,
+                        scalar,
+                        last: stored,
+                    };
+                    match frame.locals.iter_mut().find(|l| l.name == local.name) {
+                        Some(existing) => *existing = local,
+                        None => frame.locals.push(local),
+                    }
                 }
             }
         })?;
@@ -462,7 +852,7 @@ impl FuelRecorder {
                 Receipt::Return { .. }
                 | Receipt::ReturnData { .. }
                 | Receipt::ScriptResult { .. } => {}
-                _ => emit_receipt_special_event(&mut writer, receipt),
+                _ => self.emit_receipt(&mut writer, &types, &mut names, &mut frames, receipt),
             }
         }
 
@@ -480,6 +870,56 @@ impl FuelRecorder {
             .map_err(|e| eyre!("{e}"))?;
         writer.close().map_err(|e| eyre!("{e}"))?;
         Ok(())
+    }
+
+    /// Route a receipt to the event stream. A `LogData` receipt whose type
+    /// the ABI's `loggedTypes` names is decoded: its io event renders the
+    /// value, and when the visible frame's current line is `log(<name>)`
+    /// the value is also recorded as the step variable `<name>` (forc's
+    /// debug symbols name no variables, so a logged value is the trace's
+    /// source of composite values).
+    fn emit_receipt(
+        &self,
+        writer: &mut NimTraceWriter,
+        types: &ValueTypes,
+        names: &mut FunctionNames,
+        frames: &mut [Frame],
+        receipt: &Receipt,
+    ) {
+        let decoded = match receipt {
+            Receipt::LogData {
+                rb,
+                data: Some(data),
+                ..
+            } => self
+                .abi
+                .as_ref()
+                .and_then(|abi| abi.logged_types.get(rb))
+                .and_then(|ty| Some((ty, decode_value(ty, data)?))),
+            _ => None,
+        };
+        let Some((ty, value)) = decoded else {
+            emit_receipt_special_event(writer, receipt);
+            return;
+        };
+        emit_typed_log_data_event(writer, receipt, &ty.name(), &value.render());
+
+        // The value is named after the `log(<name>)` line of the innermost
+        // visible frame's latest step. Each step names one receipt at most:
+        // a later `log` whose call the debug symbols leave unmapped would
+        // otherwise take the name of the one before it.
+        let Some(frame) = frames.iter_mut().rev().find(|f| !f.hidden) else {
+            return;
+        };
+        let Some((path, line)) = frame.log_line.take() else {
+            return;
+        };
+        if let Some(name) = names.log_argument_at(&path, line)
+            && !frame.locals.iter().any(|l| l.name == name)
+        {
+            let record = types.abi(writer, &value);
+            TraceWriter::register_variable_with_full_value(writer, &name, record);
+        }
     }
 }
 
@@ -541,9 +981,12 @@ mod tests {
         assert_eq!(info.name, "compute");
         assert_eq!(
             info.params,
-            vec![("x".to_string(), false), ("flag".to_string(), true)]
+            vec![
+                ("x".to_string(), Some(ParamKind::Value(Scalar::Int("u64")))),
+                ("flag".to_string(), Some(ParamKind::Value(Scalar::Bool)))
+            ]
         );
-        assert_eq!(info.return_kind, ReturnKind::Bool);
+        assert_eq!(info.return_kind, ReturnKind::Scalar(Scalar::Bool));
 
         assert_eq!(
             names.assignment_target_at(&SourceLoc {

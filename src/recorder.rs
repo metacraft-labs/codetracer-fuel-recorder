@@ -1694,6 +1694,43 @@ pub(crate) fn emit_receipt_special_event(writer: &mut dyn TraceWriter, receipt: 
 ///
 /// Mirrors the `truncate_contract_id` helper used elsewhere in the
 /// recorder for switch-event display names.
+/// Emit a `LogData` receipt whose type the ABI names, rendering its
+/// decoded value (`type=struct Point value=Point { x: 1, y: 2 }`) in place
+/// of the length-based `u64=` / `bool=` guess of
+/// [`emit_receipt_special_event`].
+pub(crate) fn emit_typed_log_data_event(
+    writer: &mut dyn TraceWriter,
+    receipt: &Receipt,
+    type_name: &str,
+    rendered: &str,
+) {
+    let Receipt::LogData {
+        id,
+        ra,
+        rb,
+        len,
+        pc,
+        data,
+        ..
+    } = receipt
+    else {
+        emit_receipt_special_event(writer, receipt);
+        return;
+    };
+    let bytes = data.as_deref().unwrap_or_default();
+    let n = bytes.len().min(64);
+    let hex: String = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+    let more = if bytes.len() > n { "..." } else { "" };
+    TraceWriter::register_special_event(
+        writer,
+        EventLogKind::EvmEvent,
+        &format!("FuelLogData:{}", truncate_id(&format!("{id:#x}"))),
+        &format!(
+            "ra={ra} rb={rb} len={len} pc={pc:#x} data=0x{hex}{more} type={type_name} value={rendered}"
+        ),
+    );
+}
+
 fn truncate_id(hex: &str) -> String {
     if hex.len() > 10 {
         format!("{}...", &hex[..10])

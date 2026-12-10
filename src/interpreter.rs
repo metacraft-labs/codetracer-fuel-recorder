@@ -82,6 +82,16 @@ impl FuelInterpreter {
     where
         F: FnMut(&StepState),
     {
+        self.run_with_memory(|step, _memory| callback(step))
+    }
+
+    /// Like [`Self::run`], also giving the callback read access to the VM's
+    /// memory at the step: `memory(addr, len)` is the `len` bytes at `addr`,
+    /// or `None` when that range is not readable.
+    pub fn run_with_memory<F>(&self, mut callback: F) -> Result<RunOutcome>
+    where
+        F: FnMut(&StepState, &dyn Fn(u64, usize) -> Option<Vec<u8>>),
+    {
         let mut vm = Interpreter::<_, _, _, NotSupportedEcal>::with_memory_storage();
         vm.set_single_stepping(true);
 
@@ -126,7 +136,10 @@ impl FuelInterpreter {
                             instruction,
                         };
 
-                        callback(&step);
+                        let memory = |addr: u64, len: usize| -> Option<Vec<u8>> {
+                            vm.memory().read(addr, len).ok().map(|b| b.to_vec())
+                        };
+                        callback(&step, &memory);
                         step_count += 1;
                     }
                     state = vm.resume().map_err(|e| eyre!("resume failed: {e:?}"))?;
