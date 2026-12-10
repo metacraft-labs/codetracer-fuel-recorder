@@ -579,3 +579,51 @@ fn long_vector_of_fixed_strings_decodes() {
     let bytes = [word(n), vec![b'a'; n as usize]].concat();
     assert!(decode_value(&ty, &bytes).is_some());
 }
+
+/// A vector of non-zero-sized elements is bounded by the input left, not by
+/// the zero-sized budget: a 70000-byte `Vec<u8>` decodes.
+#[test]
+fn long_vector_of_bytes_decodes() {
+    let ty = AbiType::Vec {
+        name: "struct std::vec::Vec<u8>".into(),
+        elem: Box::new(AbiType::UInt(8)),
+    };
+    let n = 70_000u64;
+    let bytes = [word(n), vec![1; n as usize]].concat();
+    let v = decode_value(&ty, &bytes);
+    assert!(matches!(&v, Some(AbiValue::Vec(_, items)) if items.len() == n as usize));
+}
+
+/// A type the decoder cannot read decodes to nothing, whatever the bytes.
+#[test]
+fn unsupported_types_do_not_decode() {
+    let ty = AbiType::Unsupported("raw untyped ptr".into());
+    assert_eq!(decode_value(&ty, &[]), None);
+    assert_eq!(decode_value_prefix(&ty, &word(1)), None);
+}
+
+/// Every function in the ABI must have a name.
+#[test]
+fn nameless_function_is_rejected() {
+    let json = r#"{"functions": [{"inputs": [], "output": {"name": "", "type": "u64"}}]}"#;
+    assert!(AbiSchema::from_json(json).is_err());
+}
+
+/// A malformed metadata type that contains itself is reported as
+/// unsupported instead of recursing without bound.
+#[test]
+fn self_containing_metadata_type_is_unsupported_not_a_crash() {
+    let schema = abi(
+        vec![json!({"type": "struct Node", "concreteTypeId": "nd", "metadataTypeId": 0})],
+        vec![json!({"type": "struct Node", "metadataTypeId": 0,
+                    "components": [{"name": "next", "typeId": 0}]})],
+        json!([]),
+        UNIT,
+        json!({"loggedTypes": [{"logId": "1", "concreteTypeId": "nd"}]}),
+    );
+    assert!(
+        matches!(schema.logged_types[&1], AbiType::Unsupported(_)),
+        "{:?}",
+        schema.logged_types[&1]
+    );
+}
