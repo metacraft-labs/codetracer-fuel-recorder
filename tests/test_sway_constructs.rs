@@ -104,10 +104,14 @@ impl Fixture {
     /// `package` copied next to this fixture, as `0x` + 64 hex digits.
     fn sibling_contract_id(&self, package: &str) -> String {
         let dir = self.dir.parent().unwrap().join(package);
+        // forc prints the "Contract id:" line at info level, so an inherited
+        // RUST_LOG=error (or stricter) would silence it and the parse below
+        // would fail with an empty stdout.
         let out = Command::new("forc")
             .arg("contract-id")
             .arg("--path")
             .arg(&dir)
+            .env_remove("RUST_LOG")
             .output()
             .expect("run forc contract-id");
         let stdout = String::from_utf8_lossy(&out.stdout);
