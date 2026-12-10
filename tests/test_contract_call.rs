@@ -577,3 +577,19 @@ fn test_exit_predicate_outside_a_predicate_keeps_the_call_stack() {
     );
     assert!(!tracker.is_predicate());
 }
+
+#[test]
+fn test_script_return_keeps_the_script_context() {
+    // A script ends with a Return receipt of its own (from the zero
+    // ContractId). There is no call to return from, so the script context
+    // stays and no switch is reported.
+    let mut tracker = ContractCallTracker::new();
+    let switches = tracker.process_receipts(&[make_return_receipt(ContractId::zeroed())]);
+    assert!(switches.is_empty(), "{switches:?}");
+    assert_eq!(tracker.call_depth(), 1);
+    assert_eq!(
+        tracker.current_execution_context(),
+        ExecutionContext::Script
+    );
+    assert_eq!(tracker.current_contract_id(), &ContractId::zeroed());
+}
