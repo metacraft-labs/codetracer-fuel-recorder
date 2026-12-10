@@ -534,3 +534,62 @@ fn test_source_map_fallback_for_unknown_contract() {
     assert_eq!(path, Path::new("default.sw"));
     assert_eq!(line, 100); // 99 + 1
 }
+
+// ---------------------------------------------------------------------------
+// Display names and predicate exit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_context_display_names() {
+    // Each context is named for its kind; a contract by the callee's id,
+    // truncated to its first 8 hex digits.
+    let mut tracker = ContractCallTracker::new();
+    assert_eq!(tracker.current_context().display_name, "script");
+
+    let caller = ContractId::zeroed();
+    let callee = ContractId::new([0xab; 32]);
+    tracker.process_receipts(&[make_call_receipt(caller, callee)]);
+    assert_eq!(
+        tracker.current_context().display_name,
+        "contract:0xabababab..."
+    );
+
+    let mut tracker = ContractCallTracker::new();
+    tracker.enter_predicate();
+    assert_eq!(tracker.current_context().display_name, "predicate");
+}
+
+#[test]
+fn test_exit_predicate_outside_a_predicate_keeps_the_call_stack() {
+    // Leaving predicate mode removes a predicate frame only: called while a
+    // contract frame is on top, it leaves the call stack as it is.
+    let mut tracker = ContractCallTracker::new();
+    let contract = make_contract_id(0x11);
+    tracker.process_receipts(&[make_call_receipt(ContractId::zeroed(), contract)]);
+    assert_eq!(tracker.call_depth(), 2);
+
+    tracker.exit_predicate();
+    assert_eq!(tracker.call_depth(), 2);
+    assert_eq!(tracker.current_contract_id(), &contract);
+    assert_eq!(
+        tracker.current_execution_context(),
+        ExecutionContext::Contract
+    );
+    assert!(!tracker.is_predicate());
+}
+
+#[test]
+fn test_script_return_keeps_the_script_context() {
+    // A script ends with a Return receipt of its own (from the zero
+    // ContractId). There is no call to return from, so the script context
+    // stays and no switch is reported.
+    let mut tracker = ContractCallTracker::new();
+    let switches = tracker.process_receipts(&[make_return_receipt(ContractId::zeroed())]);
+    assert!(switches.is_empty(), "{switches:?}");
+    assert_eq!(tracker.call_depth(), 1);
+    assert_eq!(
+        tracker.current_execution_context(),
+        ExecutionContext::Script
+    );
+    assert_eq!(tracker.current_contract_id(), &ContractId::zeroed());
+}
