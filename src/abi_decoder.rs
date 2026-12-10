@@ -289,8 +289,8 @@ pub enum AbiType {
     Unsupported(String),
 }
 
-/// The most elements of a zero-sized type (`()`, an empty struct) a
-/// `Vec` is decoded with.
+/// The most elements of a zero-sized type (`()`, an empty struct) the
+/// vectors in one decoded value hold together.
 const MAX_ZERO_SIZED_ELEMENTS: usize = 1 << 16;
 
 impl AbiType {
@@ -423,6 +423,19 @@ impl AbiValue {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Zero-sized elements this value may still decode (see
+    /// [`MAX_ZERO_SIZED_ELEMENTS`]).
+    zero_sized_left: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            zero_sized_left: MAX_ZERO_SIZED_ELEMENTS,
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -511,14 +524,12 @@ impl<'a> Reader<'a> {
             AbiType::Vec { elem, .. } => {
                 let n = usize::try_from(self.u64()?).ok()?;
                 // Each element takes at least one byte, except a zero-sized
-                // one: bound those by a count no real vector reaches, so a
-                // corrupt length cannot run the decoder out of memory.
-                let bound = if elem.is_zero_sized() {
-                    MAX_ZERO_SIZED_ELEMENTS
-                } else {
-                    self.bytes.len() - self.pos
-                };
-                if n > bound {
+                // one: those share one budget per value, which no real value
+                // exhausts, so a corrupt length (or nested vectors of them)
+                // cannot run the decoder out of memory.
+                if elem.is_zero_sized() {
+                    self.zero_sized_left = self.zero_sized_left.checked_sub(n)?;
+                } else if n > self.bytes.len() - self.pos {
                     return None;
                 }
                 AbiValue::Vec(
@@ -538,7 +549,7 @@ impl<'a> Reader<'a> {
 /// Decode `bytes`, which must hold exactly one value of `ty` in the ABI's
 /// encoding version 1. `None` when they do not.
 pub fn decode_value(ty: &AbiType, bytes: &[u8]) -> Option<AbiValue> {
-    let mut reader = Reader { bytes, pos: 0 };
+    let mut reader = Reader::new(bytes);
     let value = reader.value(ty)?;
     (reader.pos == bytes.len()).then_some(value)
 }
@@ -546,7 +557,7 @@ pub fn decode_value(ty: &AbiType, bytes: &[u8]) -> Option<AbiValue> {
 /// Decode a value of `ty` from the start of `bytes`, ignoring what follows
 /// it (a configurable's slot in the bytecode is followed by the next one).
 pub fn decode_value_prefix(ty: &AbiType, bytes: &[u8]) -> Option<AbiValue> {
-    Reader { bytes, pos: 0 }.value(ty)
+    Reader::new(bytes).value(ty)
 }
 
 /// Resolves the spec-1.x ABI's `concreteTypes` / `metadataTypes` into
@@ -863,6 +874,32 @@ mod tests {
         assert_eq!(decode_value(&ty, &word(1 << 40)), None);
         let small = decode_value(&ty, &word(3)).expect("a short Vec<()> decodes");
         assert!(matches!(&small, AbiValue::Vec(_, items) if items.len() == 3));
+    }
+
+    /// The zero-sized element bound holds for one whole value, not per
+    /// vector: nested vectors cannot multiply it.
+    #[test]
+    fn zero_sized_elements_are_bounded_across_a_value() {
+        let inner = AbiType::Vec {
+            name: "struct std::vec::Vec<()>".into(),
+            elem: Box::new(AbiType::Unit),
+        };
+        let outer = AbiType::Vec {
+            name: "struct std::vec::Vec<std::vec::Vec<()>>".into(),
+            elem: Box::new(inner),
+        };
+        let encode = |outer_len: u64, inner_len: u64| -> Vec<u8> {
+            let mut bytes = word(outer_len);
+            for _ in 0..outer_len {
+                bytes.extend(word(inner_len));
+            }
+            bytes
+        };
+        assert!(
+            decode_value(&outer, &encode(3, 40_000)).is_none(),
+            "120000 zero-sized elements in one value"
+        );
+        assert!(decode_value(&outer, &encode(3, 4)).is_some());
     }
 
     fn outcome() -> AbiType {

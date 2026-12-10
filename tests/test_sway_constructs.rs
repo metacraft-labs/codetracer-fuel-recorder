@@ -846,14 +846,18 @@ fn test_integer_widths_via_ct_print_full() {
     let top = only_value(&doc, "top");
     assert_eq!(top["kind"], "BigInt", "u64::MAX must not wrap; got {top}");
     assert_eq!(top["negative"], false, "{top}");
+    // ct-print writes BigInt magnitudes as base64: eight 0xff bytes.
+    assert_eq!(top["b"], "//////////8=", "u64::MAX's bytes; got {top}");
     assert_eq!(type_name(&doc, &top), "u64");
 
     let texts: Vec<String> = io_events(&doc).into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts.len(), 5, "one event per log; got {texts:?}");
     for (text, want) in texts.iter().zip([
         "type=u8 value=255",
         "type=u16 value=256",
         "type=u32 value=65536",
         "type=u64 value=4294967296",
+        "type=u64 value=18446744073709551615",
     ]) {
         assert!(text.contains(want), "`{want}` expected in {text}");
         assert!(

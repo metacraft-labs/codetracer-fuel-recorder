@@ -374,6 +374,27 @@ mod tests {
     use super::*;
     use fuel_asm::op;
 
+    fn contract(salt: u8) -> ContractCode {
+        ContractCode {
+            bytecode: vec![op::ret(0x01)].into_iter().collect(),
+            storage_slots: Vec::new(),
+            salt: Salt::from([salt; 32]),
+        }
+    }
+
+    /// The salt is part of the id, as it is of forc's `CONTRACT_ID`, and a
+    /// contract listed twice under one id is deployed once.
+    #[test]
+    fn contract_ids_use_the_salt_and_dedupe() {
+        assert_ne!(contract(0).id(), contract(1).id());
+        assert_eq!(contract(1).id(), contract(1).id());
+        let interp = FuelInterpreter::new(simple_arithmetic_bytecode())
+            .unwrap()
+            .with_contracts(vec![contract(0), contract(1), contract(0)]);
+        let ids: Vec<ContractId> = interp.contracts.iter().map(ContractCode::id).collect();
+        assert_eq!(ids, vec![contract(0).id(), contract(1).id()]);
+    }
+
     fn simple_arithmetic_bytecode() -> Vec<u8> {
         vec![
             op::movi(0x10, 10),

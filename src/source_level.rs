@@ -807,6 +807,33 @@ struct ContractCallSite {
     args: std::result::Result<Vec<(String, AbiValue)>, String>,
 }
 
+/// The direct `configurable` constants of `abi`, decoded from `bytecode`
+/// (where the SDKs write configured values), or why one cannot be.
+/// Indirect ones (heap types) are not read.
+fn configurable_values(
+    abi: &AbiSchema,
+    bytecode: &[u8],
+) -> Vec<(String, std::result::Result<AbiValue, String>)> {
+    abi.configurables
+        .iter()
+        .filter(|c| !c.indirect)
+        .map(|c| {
+            let value = bytecode
+                .get(c.offset..)
+                .and_then(|slot| decode_value_prefix(&c.ty, slot))
+                .ok_or_else(|| {
+                    format!(
+                        "cannot decode configurable `{}` of type {} at offset {}",
+                        c.name,
+                        c.ty.name(),
+                        c.offset
+                    )
+                });
+            (c.name.clone(), value)
+        })
+        .collect()
+}
+
 /// The most argument bytes read for one contract call.
 const MAX_CALL_ARGS_BYTES: u64 = 1 << 20;
 
@@ -839,17 +866,20 @@ fn read_contract_call<'a>(
         let method = method.as_deref().ok_or("the method name is unreadable")?;
         let sig = signature(&contract, method)
             .ok_or_else(|| format!("no ABI signature for `{method}`"))?;
+        if sig.inputs.is_empty() {
+            return Ok(Vec::new());
+        }
         let args_ptr = params
             .as_ref()
             .and_then(|p| word(&p[8..16]))
             .ok_or("the argument pointer is unreadable")?;
         let end = if args_ptr < sp {
             sp
-        } else if args_ptr >= hp {
+        } else if args_ptr >= hp && args_ptr < VM_MAX_RAM {
             VM_MAX_RAM
         } else {
             return Err(format!(
-                "the arguments at {args_ptr:#x} are in unallocated memory"
+                "the arguments at {args_ptr:#x} are outside the stack and the heap"
             ));
         };
         let window = (end - args_ptr).min(MAX_CALL_ARGS_BYTES);
@@ -914,16 +944,11 @@ impl FuelRecorder {
 
         // `configurable` constants, read from the bytecode the program runs
         // (where the SDKs write configured values).
-        let mut configurables: Vec<(String, AbiValue)> = self
+        let mut configurables = self
             .abi
-            .iter()
-            .flat_map(|abi| abi.configurables.iter())
-            .filter(|c| !c.indirect)
-            .filter_map(|c| {
-                let value = decode_value_prefix(&c.ty, bytecode.get(c.offset..)?)?;
-                Some((c.name.clone(), value))
-            })
-            .collect();
+            .as_ref()
+            .map(|abi| configurable_values(abi, &bytecode))
+            .unwrap_or_default();
 
         let interp = FuelInterpreter::new(bytecode)?
             .with_contracts(contracts.iter().map(|c| c.code.clone()).collect());
@@ -1183,7 +1208,18 @@ impl FuelRecorder {
                         frame.last = Some((loc.path.clone(), loc.line));
                         frame.log_line = frame.last.clone();
                         for (name, value) in configurables.drain(..) {
-                            let record = types.abi(&mut writer, &value);
+                            let record = match value {
+                                Ok(value) => types.abi(&mut writer, &value),
+                                // One that cannot be read says why.
+                                Err(msg) => ValueRecord::Error {
+                                    msg,
+                                    type_id: TraceWriter::ensure_type_id(
+                                        &mut writer,
+                                        TypeKind::Error,
+                                        "error",
+                                    ),
+                                },
+                            };
                             TraceWriter::register_variable_with_full_value(
                                 &mut writer,
                                 &name,
@@ -1528,6 +1564,70 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("a", "20".to_string()), ("b", "22".to_string())]
         );
+    }
+
+    /// A configurable that cannot be decoded is kept, with the reason,
+    /// rather than dropped.
+    #[test]
+    fn undecodable_configurables_are_reported() {
+        let u64_id = "1506e6f44c1d6291cdf46395a8e573276a4fa79e8ace3fc891e092ef32d1b0a0";
+        let json = format!(
+            r#"{{"programType": "script", "concreteTypes": [{{"type": "u64", "concreteTypeId": "{u64_id}"}}],
+               "metadataTypes": [], "functions": [], "loggedTypes": [],
+               "configurables": [{{"name": "GOOD", "concreteTypeId": "{u64_id}", "offset": 0}},
+                                 {{"name": "ODD", "concreteTypeId": "dead", "offset": 0}},
+                                 {{"name": "PAST", "concreteTypeId": "{u64_id}", "offset": 64}}]}}"#
+        );
+        let abi = AbiSchema::from_json(&json).expect("abi");
+        let values = configurable_values(&abi, &7u64.to_be_bytes());
+        let names: Vec<&str> = values.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["GOOD", "ODD", "PAST"]);
+        assert_eq!(
+            values[0].1.as_ref().map(AbiValue::render),
+            Ok("7".to_string())
+        );
+        assert!(values[1].1.is_err(), "{:?}", values[1]);
+        assert!(values[2].1.is_err(), "{:?}", values[2]);
+    }
+
+    /// An argument pointer past the end of memory is reported, not
+    /// computed with: the VM does not validate it.
+    #[test]
+    fn contract_call_argument_pointer_past_memory_is_reported() {
+        let (sp, hp) = (0x10000u64, 0x20000u64);
+        let mut image = vec![0u8; sp as usize];
+        put(&mut image, 0x100, &[7; 32]);
+        put(&mut image, 0x120, &0x200u64.to_be_bytes());
+        put(&mut image, 0x128, &(VM_MAX_RAM + 8).to_be_bytes());
+        put(&mut image, 0x200, &3u64.to_be_bytes());
+        put(&mut image, 0x208, b"add");
+        let memory = vm_memory(sp, hp, image);
+        let sig = AbiSignature {
+            inputs: vec![("a".to_string(), AbiType::UInt(64))],
+            output: AbiType::UInt(64),
+        };
+        let site = read_contract_call(&memory, 0x100, sp, hp, |_, _| Some(&sig)).expect("site");
+        assert!(site.args.is_err(), "{:?}", site.args);
+    }
+
+    /// A method without parameters has no arguments to read, wherever its
+    /// argument pointer points.
+    #[test]
+    fn contract_call_without_parameters_reads_no_arguments() {
+        let (sp, hp) = (0x10000u64, 0x20000u64);
+        let mut image = vec![0u8; sp as usize];
+        put(&mut image, 0x100, &[7; 32]);
+        put(&mut image, 0x120, &0x200u64.to_be_bytes());
+        put(&mut image, 0x128, &(sp + 8).to_be_bytes());
+        put(&mut image, 0x200, &3u64.to_be_bytes());
+        put(&mut image, 0x208, b"get");
+        let memory = vm_memory(sp, hp, image);
+        let sig = AbiSignature {
+            inputs: Vec::new(),
+            output: AbiType::UInt(64),
+        };
+        let site = read_contract_call(&memory, 0x100, sp, hp, |_, _| Some(&sig)).expect("site");
+        assert_eq!(site.args, Ok(Vec::new()));
     }
 
     /// A call whose method name cannot be read still names its contract,

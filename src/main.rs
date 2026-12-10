@@ -376,7 +376,23 @@ struct ContractDependency {
 /// table. Only path dependencies can be recorded: a contract that comes
 /// from a registry or git has no local source to build here.
 fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> {
-    fn visit(dir: &Path, seen: &mut Vec<ContractDependency>) -> Result<()> {
+    fn visit(
+        dir: &Path,
+        path: &mut Vec<PathBuf>,
+        seen: &mut Vec<ContractDependency>,
+    ) -> Result<()> {
+        if let Some(at) = path.iter().position(|p| p == dir) {
+            let cycle: Vec<String> = path[at..]
+                .iter()
+                .chain(std::iter::once(&dir.to_path_buf()))
+                .map(|p| p.display().to_string())
+                .collect();
+            return Err(eyre::eyre!(
+                "contract dependency cycle: {}",
+                cycle.join(" -> ")
+            ));
+        }
+        path.push(dir.to_path_buf());
         let toml_path = dir.join("Forc.toml");
         let toml = std::fs::read_to_string(&toml_path)
             .with_context(|| format!("cannot read {}", toml_path.display()))?;
@@ -398,12 +414,16 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> 
             };
             let salt = match field("salt") {
                 None => fuel_types::Salt::zeroed(),
-                Some(text) => text.trim_start_matches("0x").parse().map_err(|e| {
-                    eyre::eyre!(
-                        "{}: contract dependency `{name}` has a bad salt `{text}`: {e}",
-                        toml_path.display()
-                    )
-                })?,
+                Some(text) => text
+                    .strip_prefix("0x")
+                    .unwrap_or(text)
+                    .parse()
+                    .map_err(|e| {
+                        eyre::eyre!(
+                            "{}: contract dependency `{name}` has a bad salt `{text}`: {e}",
+                            toml_path.display()
+                        )
+                    })?,
             };
             let dep = ContractDependency {
                 dir: dir
@@ -413,14 +433,18 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> 
                 salt,
             };
             if !seen.contains(&dep) {
-                visit(&dep.dir, seen)?;
+                visit(&dep.dir, path, seen)?;
                 seen.push(dep);
             }
         }
+        path.pop();
         Ok(())
     }
     let mut seen = Vec::new();
-    visit(project_dir, &mut seen)?;
+    let root = project_dir
+        .canonicalize()
+        .with_context(|| format!("project not found: {}", project_dir.display()))?;
+    visit(&root, &mut Vec::new(), &mut seen)?;
     Ok(seen)
 }
 
@@ -428,49 +452,85 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> 
 /// as its name and its `key = "string"` fields. A dependency given as a
 /// bare string (a version) has no fields.
 fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, String)>)>> {
-    /// `text` up to a `#` that is not inside a string.
-    fn strip_comment(text: &str) -> &str {
-        let mut quote = None;
+    /// The byte offsets in `text` that are outside strings, with their
+    /// characters. A basic string (`"..."`) may escape a quote with `\`.
+    fn outside_strings(text: &str) -> Vec<(usize, char)> {
+        let mut out = Vec::new();
+        let (mut quote, mut escaped) = (None, false);
         for (i, c) in text.char_indices() {
-            match (quote, c) {
-                (None, '"' | '\'') => quote = Some(c),
-                (Some(q), c) if c == q => quote = None,
-                (None, '#') => return &text[..i],
-                _ => {}
+            match quote {
+                None => {
+                    if c == '"' || c == '\'' {
+                        quote = Some(c);
+                    } else {
+                        out.push((i, c));
+                    }
+                }
+                Some(_) if escaped => escaped = false,
+                Some('"') if c == '\\' => escaped = true,
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
             }
         }
-        text
+        out
+    }
+    /// `text` up to a `#` that is not inside a string.
+    fn strip_comment(text: &str) -> &str {
+        match outside_strings(text).into_iter().find(|(_, c)| *c == '#') {
+            Some((i, _)) => &text[..i],
+            None => text,
+        }
     }
     /// `text` split at each `sep` that is not inside a string.
     fn split_outside_strings(text: &str, sep: char) -> Vec<&str> {
         let mut parts = Vec::new();
-        let (mut quote, mut from) = (None, 0);
-        for (i, c) in text.char_indices() {
-            match (quote, c) {
-                (None, '"' | '\'') => quote = Some(c),
-                (Some(q), c) if c == q => quote = None,
-                (None, c) if c == sep => {
-                    parts.push(&text[from..i]);
-                    from = i + c.len_utf8();
-                }
-                _ => {}
+        let mut from = 0;
+        for (i, c) in outside_strings(text) {
+            if c == sep {
+                parts.push(&text[from..i]);
+                from = i + c.len_utf8();
             }
         }
         parts.push(&text[from..]);
         parts
     }
+    /// The value of a string literal: a basic string's escapes resolved, a
+    /// literal (`'...'`) one as written.
     fn unquote(text: &str) -> Option<String> {
         let t = text.trim();
-        ['"', '\'']
-            .iter()
-            .find_map(|q| t.strip_prefix(*q)?.strip_suffix(*q))
-            .map(str::to_string)
+        if let Some(lit) = t.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            return Some(lit.to_string());
+        }
+        let inner = t.strip_prefix('"')?.strip_suffix('"')?;
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' | 'U' => return None,
+                other => out.push(other),
+            }
+        }
+        Some(out)
     }
-    fn key_value(line: &str) -> Option<(String, &str)> {
-        let (key, value) = line.split_once('=')?;
-        let key = key.trim();
-        let key = unquote(key).unwrap_or_else(|| key.to_string());
-        Some((key, value.trim()))
+    /// `key = value`, split at the first `=` outside strings, with a
+    /// dotted key (`name.path`) split into its parts.
+    fn key_value(line: &str) -> Option<(Vec<String>, &str)> {
+        let (at, _) = outside_strings(line).into_iter().find(|(_, c)| *c == '=')?;
+        let key = split_outside_strings(&line[..at], '.')
+            .into_iter()
+            .map(|part| {
+                let part = part.trim();
+                unquote(part).unwrap_or_else(|| part.to_string())
+            })
+            .collect();
+        Some((key, line[at + 1..].trim()))
     }
     fn fields(text: &str) -> Result<Vec<(String, String)>> {
         let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
@@ -485,7 +545,7 @@ fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, S
             let (key, value) = key_value(part)
                 .ok_or_else(|| eyre::eyre!("cannot read `{}` in `{text}`", part.trim()))?;
             if let Some(value) = unquote(value) {
-                out.push((key, value));
+                out.push((key.join("."), value));
             }
         }
         Ok(out)
@@ -518,15 +578,32 @@ fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, S
         match section {
             Section::Other => {}
             Section::Inline => {
-                let (name, value) =
+                let (key, value) =
                     key_value(line).ok_or_else(|| eyre::eyre!("cannot read `{line}`"))?;
-                entries.push((name, fields(value)?));
+                match key.split_first() {
+                    // `name = { path = "..." }` or `name = "1.0"`.
+                    Some((name, [])) => entries.push((name.clone(), fields(value)?)),
+                    // A dotted key: `name.path = "..."`.
+                    Some((name, field)) => {
+                        let at = match entries.iter().position(|(n, _)| n == name) {
+                            Some(at) => at,
+                            None => {
+                                entries.push((name.clone(), Vec::new()));
+                                entries.len() - 1
+                            }
+                        };
+                        if let Some(value) = unquote(value) {
+                            entries[at].1.push((field.join("."), value));
+                        }
+                    }
+                    None => return Err(eyre::eyre!("cannot read `{line}`")),
+                }
             }
             Section::Table(i) => {
                 let (key, value) =
                     key_value(line).ok_or_else(|| eyre::eyre!("cannot read `{line}`"))?;
                 if let Some(value) = unquote(value) {
-                    entries[i].1.push((key, value));
+                    entries[i].1.push((key.join("."), value));
                 }
             }
         }
@@ -798,5 +875,55 @@ mod tests {
             vec![fuel_types::Salt::zeroed(), salt, fuel_types::Salt::zeroed()],
             "the `salt` forc derives CONTRACT_ID with is kept"
         );
+    }
+
+    /// Dotted keys and escaped quotes are TOML too.
+    #[test]
+    fn contract_dependencies_reads_dotted_keys_and_escapes() {
+        let entries = parse_contract_dependencies(
+            "[contract-dependencies]\n\
+             dotted.path = \"../dotted\"\n\
+             dotted.salt = \"0x01\"\n\
+             quoted = { path = \"../q\\\"x # y\", salt = \"0x02\" } # comment\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "dotted".to_string(),
+                    vec![
+                        ("path".to_string(), "../dotted".to_string()),
+                        ("salt".to_string(), "0x01".to_string())
+                    ]
+                ),
+                (
+                    "quoted".to_string(),
+                    vec![
+                        ("path".to_string(), "../q\"x # y".to_string()),
+                        ("salt".to_string(), "0x02".to_string())
+                    ]
+                ),
+            ]
+        );
+    }
+
+    /// Two contracts that depend on each other are an error, not an
+    /// endless recursion.
+    #[test]
+    fn contract_dependency_cycles_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        package(
+            root.path(),
+            "a",
+            "[contract-dependencies]\nb = { path = \"../b\" }\n",
+        );
+        package(
+            root.path(),
+            "b",
+            "[contract-dependencies]\na = { path = \"../a\" }\n",
+        );
+        let err = contract_dependencies(&root.path().join("a")).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "{err}");
     }
 }
