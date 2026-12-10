@@ -1688,12 +1688,6 @@ pub(crate) fn emit_receipt_special_event(writer: &mut dyn TraceWriter, receipt: 
     }
 }
 
-/// Truncate a long hex-formatted identifier (`0x…`) to the leading 10
-/// chars + `…` so the `metadata` slot of a `register_special_event`
-/// record stays short.
-///
-/// Mirrors the `truncate_contract_id` helper used elsewhere in the
-/// recorder for switch-event display names.
 /// Emit a `LogData` receipt whose type the ABI names, rendering its
 /// decoded value (`type=struct Point value=Point { x: 1, y: 2 }`) in place
 /// of the length-based `u64=` / `bool=` guess of
@@ -1731,6 +1725,12 @@ pub(crate) fn emit_typed_log_data_event(
     );
 }
 
+/// Truncate a long hex-formatted identifier (`0x…`) to the leading 10
+/// chars + `…` so the `metadata` slot of a `register_special_event`
+/// record stays short.
+///
+/// Mirrors the `truncate_contract_id` helper used elsewhere in the
+/// recorder for switch-event display names.
 fn truncate_id(hex: &str) -> String {
     if hex.len() > 10 {
         format!("{}...", &hex[..10])

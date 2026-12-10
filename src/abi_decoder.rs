@@ -151,7 +151,7 @@ impl AbiSchema {
                 _ => None,
             };
             if let (Some(id), Some(cid)) = (id, logged["concreteTypeId"].as_str()) {
-                logged_types.insert(id, resolver.concrete(cid)?);
+                logged_types.insert(id, resolver.concrete_or_unsupported(cid));
             }
         }
         let mut signatures = std::collections::HashMap::new();
@@ -184,7 +184,7 @@ impl AbiSchema {
             };
             configurables.push(AbiConfigurable {
                 name: name.to_string(),
-                ty: resolver.concrete(cid)?,
+                ty: resolver.concrete_or_unsupported(cid),
                 offset: offset as usize,
                 indirect: c["indirect"].as_bool().unwrap_or(false),
             });
@@ -289,7 +289,23 @@ pub enum AbiType {
     Unsupported(String),
 }
 
+/// The most elements of a zero-sized type (`()`, an empty struct) a
+/// `Vec` is decoded with.
+const MAX_ZERO_SIZED_ELEMENTS: usize = 1 << 16;
+
 impl AbiType {
+    /// Whether a value of this type takes no bytes in the encoding.
+    fn is_zero_sized(&self) -> bool {
+        match self {
+            AbiType::Unit => true,
+            AbiType::Struct { fields, .. } => fields.iter().all(|(_, t)| t.is_zero_sized()),
+            AbiType::Tuple(items) => items.iter().all(AbiType::is_zero_sized),
+            AbiType::Array(elem, n) => *n == 0 || elem.is_zero_sized(),
+            AbiType::StrArray(n) => *n == 0,
+            _ => false,
+        }
+    }
+
     /// The type's Sway spelling, as the ABI writes it.
     pub fn name(&self) -> String {
         match self {
@@ -494,6 +510,17 @@ impl<'a> Reader<'a> {
             ),
             AbiType::Vec { elem, .. } => {
                 let n = usize::try_from(self.u64()?).ok()?;
+                // Each element takes at least one byte, except a zero-sized
+                // one: bound those by a count no real vector reaches, so a
+                // corrupt length cannot run the decoder out of memory.
+                let bound = if elem.is_zero_sized() {
+                    MAX_ZERO_SIZED_ELEMENTS
+                } else {
+                    self.bytes.len() - self.pos
+                };
+                if n > bound {
+                    return None;
+                }
                 AbiValue::Vec(
                     ty.clone(),
                     (0..n).map(|_| self.value(elem)).collect::<Option<_>>()?,
@@ -552,6 +579,14 @@ impl<'a> TypeResolver<'a> {
                 .filter_map(|t| Some((t["metadataTypeId"].as_u64()?, t)))
                 .collect(),
         }
+    }
+
+    /// [`Self::concrete`], or [`AbiType::Unsupported`] naming why not: one
+    /// logged type or configurable the decoder cannot read must not cost
+    /// the recording the rest of the ABI.
+    fn concrete_or_unsupported(&self, id: &str) -> AbiType {
+        self.concrete(id)
+            .unwrap_or_else(|e| AbiType::Unsupported(format!("<{e}>")))
     }
 
     fn concrete(&self, id: &str) -> Result<AbiType> {
@@ -785,6 +820,49 @@ mod tests {
 
     fn word(n: u64) -> Vec<u8> {
         n.to_be_bytes().to_vec()
+    }
+
+    /// One logged type or configurable the decoder cannot resolve must not
+    /// cost the recording the rest of the ABI: it decodes as unsupported.
+    #[test]
+    fn unresolvable_logged_and_configurable_types_are_unsupported() {
+        let u64_id = "1506e6f44c1d6291cdf46395a8e573276a4fa79e8ace3fc891e092ef32d1b0a0";
+        let json = FORC_0_70_ABI
+            .replace(
+                r#""loggedTypes": []"#,
+                &format!(
+                    r#""loggedTypes": [{{"logId": "1", "concreteTypeId": "dead"}},
+                                       {{"logId": "2", "concreteTypeId": "{u64_id}"}}]"#
+                ),
+            )
+            .replace(
+                r#""configurables": []"#,
+                r#""configurables": [{"name": "X", "concreteTypeId": "dead", "offset": 8}]"#,
+            );
+        let abi = AbiSchema::from_json(&json).expect("the rest of the ABI still loads");
+        assert!(
+            matches!(abi.logged_types[&1], AbiType::Unsupported(_)),
+            "{:?}",
+            abi.logged_types[&1]
+        );
+        assert_eq!(abi.logged_types[&2], AbiType::UInt(64));
+        assert_eq!(abi.configurables.len(), 1);
+        assert!(matches!(abi.configurables[0].ty, AbiType::Unsupported(_)));
+        assert_eq!(abi.function_names(), vec!["main"]);
+    }
+
+    /// A `Vec` of zero-sized elements takes no bytes per element, so its
+    /// length is not bounded by the input: an absurd one is rejected
+    /// instead of being materialised.
+    #[test]
+    fn zero_sized_vec_length_is_bounded() {
+        let ty = AbiType::Vec {
+            name: "struct std::vec::Vec<()>".into(),
+            elem: Box::new(AbiType::Unit),
+        };
+        assert_eq!(decode_value(&ty, &word(1 << 40)), None);
+        let small = decode_value(&ty, &word(3)).expect("a short Vec<()> decodes");
+        assert!(matches!(&small, AbiValue::Vec(_, items) if items.len() == 3));
     }
 
     fn outcome() -> AbiType {

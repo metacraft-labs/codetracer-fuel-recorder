@@ -9,9 +9,11 @@ fn main() -> u64 {
     let short: u16 = narrow.as_u16() + 1;
     let medium: u32 = 65535u32 + 1;
     let wide: u64 = 4294967295u64 + 1;
+    let top: u64 = wide * 4294967295 + 4294967295;
     log(narrow);
     log(short);
     log(medium);
     log(wide);
+    log(top);
     wide
 }

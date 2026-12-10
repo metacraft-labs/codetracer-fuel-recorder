@@ -332,12 +332,12 @@ fn record(args: RecordArgs) -> Result<()> {
     // runs, as forc's `[contract-dependencies]` describe them.
     let mut contract_builds = Vec::new();
     let mut contracts = Vec::new();
-    for dir in contract_dependencies(&project_dir)? {
+    for dep in contract_dependencies(&project_dir)? {
         let build = tempfile::Builder::new()
             .prefix("codetracer-fuel-forc-")
             .tempdir()
             .context("cannot create a build directory for forc")?;
-        contracts.push(build_contract(&dir, build.path())?);
+        contracts.push(build_contract(&dep.dir, build.path(), dep.salt)?);
         contract_builds.push(build);
     }
     if contracts.is_empty() {
@@ -360,44 +360,60 @@ fn record(args: RecordArgs) -> Result<()> {
     Ok(())
 }
 
-/// The project directories of `project_dir`'s `[contract-dependencies]`,
-/// and of theirs, each once, dependencies first.
+/// A `[contract-dependencies]` entry with local source: the contract's
+/// project directory and the salt forc derives its `CONTRACT_ID` with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContractDependency {
+    dir: PathBuf,
+    salt: fuel_types::Salt,
+}
+
+/// The contract dependencies of `project_dir`, and of theirs, each once,
+/// dependencies first.
 ///
-/// Only the `name = { path = "..." }` form is read: a contract that comes
+/// Both forms forc accepts are read: `name = { path = "...", salt = "0x..." }`
+/// under `[contract-dependencies]`, and a `[contract-dependencies.name]`
+/// table. Only path dependencies can be recorded: a contract that comes
 /// from a registry or git has no local source to build here.
-fn contract_dependencies(project_dir: &Path) -> Result<Vec<PathBuf>> {
-    fn visit(dir: &Path, seen: &mut Vec<PathBuf>) -> Result<()> {
+fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> {
+    fn visit(dir: &Path, seen: &mut Vec<ContractDependency>) -> Result<()> {
         let toml_path = dir.join("Forc.toml");
         let toml = std::fs::read_to_string(&toml_path)
             .with_context(|| format!("cannot read {}", toml_path.display()))?;
-        let mut in_section = false;
-        for line in toml.lines().map(str::trim) {
-            if line.starts_with('[') {
-                in_section = line == "[contract-dependencies]";
-                continue;
-            }
-            if !in_section || line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some(rel) = line
-                .split_once("path")
-                .and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
-                .and_then(|rest| rest.trim_start().strip_prefix('"'))
-                .and_then(|rest| rest.split_once('"'))
-                .map(|(path, _)| path)
-            else {
+        let entries = parse_contract_dependencies(&toml)
+            .map_err(|e| eyre::eyre!("{}: {e}", toml_path.display()))?;
+        for (name, fields) in entries {
+            let field = |key: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            let Some(rel) = field("path") else {
                 return Err(eyre::eyre!(
-                    "{}: contract dependency `{line}` has no local `path`; only path \
+                    "{}: contract dependency `{name}` has no local `path`; only path \
                      dependencies can be built and deployed for recording",
                     toml_path.display()
                 ));
             };
-            let dep = dir
-                .join(rel)
-                .canonicalize()
-                .with_context(|| format!("contract dependency not found: {rel}"))?;
+            let salt = match field("salt") {
+                None => fuel_types::Salt::zeroed(),
+                Some(text) => text.trim_start_matches("0x").parse().map_err(|e| {
+                    eyre::eyre!(
+                        "{}: contract dependency `{name}` has a bad salt `{text}`: {e}",
+                        toml_path.display()
+                    )
+                })?,
+            };
+            let dep = ContractDependency {
+                dir: dir
+                    .join(rel)
+                    .canonicalize()
+                    .with_context(|| format!("contract dependency not found: {rel}"))?,
+                salt,
+            };
             if !seen.contains(&dep) {
-                visit(&dep, seen)?;
+                visit(&dep.dir, seen)?;
                 seen.push(dep);
             }
         }
@@ -408,9 +424,119 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(seen)
 }
 
+/// The `[contract-dependencies]` entries of a `Forc.toml`, in order, each
+/// as its name and its `key = "string"` fields. A dependency given as a
+/// bare string (a version) has no fields.
+fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, String)>)>> {
+    /// `text` up to a `#` that is not inside a string.
+    fn strip_comment(text: &str) -> &str {
+        let mut quote = None;
+        for (i, c) in text.char_indices() {
+            match (quote, c) {
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                (None, '#') => return &text[..i],
+                _ => {}
+            }
+        }
+        text
+    }
+    /// `text` split at each `sep` that is not inside a string.
+    fn split_outside_strings(text: &str, sep: char) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let (mut quote, mut from) = (None, 0);
+        for (i, c) in text.char_indices() {
+            match (quote, c) {
+                (None, '"' | '\'') => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                (None, c) if c == sep => {
+                    parts.push(&text[from..i]);
+                    from = i + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        parts.push(&text[from..]);
+        parts
+    }
+    fn unquote(text: &str) -> Option<String> {
+        let t = text.trim();
+        ['"', '\'']
+            .iter()
+            .find_map(|q| t.strip_prefix(*q)?.strip_suffix(*q))
+            .map(str::to_string)
+    }
+    fn key_value(line: &str) -> Option<(String, &str)> {
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim();
+        let key = unquote(key).unwrap_or_else(|| key.to_string());
+        Some((key, value.trim()))
+    }
+    fn fields(text: &str) -> Result<Vec<(String, String)>> {
+        let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
+            // `name = "1.0"`: a registry version, no fields.
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for part in split_outside_strings(inner, ',') {
+            if part.trim().is_empty() {
+                continue;
+            }
+            let (key, value) = key_value(part)
+                .ok_or_else(|| eyre::eyre!("cannot read `{}` in `{text}`", part.trim()))?;
+            if let Some(value) = unquote(value) {
+                out.push((key, value));
+            }
+        }
+        Ok(out)
+    }
+
+    enum Section {
+        Other,
+        Inline,
+        Table(usize),
+    }
+    let mut section = Section::Other;
+    let mut entries: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for line in toml.lines().map(|l| strip_comment(l).trim()) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let header = header.trim();
+            section = if header == "contract-dependencies" {
+                Section::Inline
+            } else if let Some(name) = header.strip_prefix("contract-dependencies.") {
+                let name = unquote(name).unwrap_or_else(|| name.trim().to_string());
+                entries.push((name, Vec::new()));
+                Section::Table(entries.len() - 1)
+            } else {
+                Section::Other
+            };
+            continue;
+        }
+        match section {
+            Section::Other => {}
+            Section::Inline => {
+                let (name, value) =
+                    key_value(line).ok_or_else(|| eyre::eyre!("cannot read `{line}`"))?;
+                entries.push((name, fields(value)?));
+            }
+            Section::Table(i) => {
+                let (key, value) =
+                    key_value(line).ok_or_else(|| eyre::eyre!("cannot read `{line}`"))?;
+                if let Some(value) = unquote(value) {
+                    entries[i].1.push((key, value));
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
 /// Build the contract project in `dir` into `out_dir` and load what
 /// recording it needs: code, initial storage, debug symbols and ABI.
-fn build_contract(dir: &Path, out_dir: &Path) -> Result<RecordedContract> {
+fn build_contract(dir: &Path, out_dir: &Path, salt: fuel_types::Salt) -> Result<RecordedContract> {
     forc_build(dir, out_dir)?;
     let bin = single_bin_in(out_dir)?;
     let stem = bin
@@ -447,6 +573,7 @@ fn build_contract(dir: &Path, out_dir: &Path) -> Result<RecordedContract> {
         code: ContractCode {
             bytecode,
             storage_slots,
+            salt,
         },
         debug,
         abi,
@@ -630,4 +757,46 @@ fn run_replay(args: ReplayArgs) -> Result<()> {
     eprintln!("  Dry run receipts: {}", summary.dry_run_receipts);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(root: &Path, name: &str, deps: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Forc.toml"),
+            format!("[project]\nname = \"{name}\"\nentry = \"main.sw\"\n\n{deps}"),
+        )
+        .unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// Both spellings forc accepts, with keys whose names contain `path`.
+    #[test]
+    fn contract_dependencies_reads_inline_and_table_forms() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = package(root.path(), "leaf", "");
+        let xpath = package(root.path(), "xpath_c", "");
+        let tabled = package(root.path(), "tabled", "");
+        let script = package(
+            root.path(),
+            "script",
+            "[contract-dependencies]\n\
+             xpath_c = { path = \"../xpath_c\" }\n\
+             leaf = { path = \"../leaf\", salt = \"0x0000000000000000000000000000000000000000000000000000000000000001\" } # salted\n\
+             \n[contract-dependencies.tabled]\npath = \"../tabled\"\n",
+        );
+        let deps = contract_dependencies(&script).expect("dependencies");
+        let dirs: Vec<PathBuf> = deps.iter().map(|d| d.dir.clone()).collect();
+        assert_eq!(dirs, vec![xpath, leaf, tabled]);
+        let salt: fuel_types::Salt = format!("{:064x}", 1).parse().unwrap();
+        assert_eq!(
+            deps.iter().map(|d| d.salt).collect::<Vec<_>>(),
+            vec![fuel_types::Salt::zeroed(), salt, fuel_types::Salt::zeroed()],
+            "the `salt` forc derives CONTRACT_ID with is kept"
+        );
+    }
 }

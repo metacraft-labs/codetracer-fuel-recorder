@@ -100,6 +100,30 @@ impl Fixture {
         }
     }
 
+    /// The id `forc contract-id` derives for the sibling contract package
+    /// `package` copied next to this fixture, as `0x` + 64 hex digits.
+    fn sibling_contract_id(&self, package: &str) -> String {
+        let dir = self.dir.parent().unwrap().join(package);
+        let out = Command::new("forc")
+            .arg("contract-id")
+            .arg("--path")
+            .arg(&dir)
+            .output()
+            .expect("run forc contract-id");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "forc contract-id failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Contract id: "))
+            .unwrap_or_else(|| panic!("no contract id in: {stdout}"))
+            .trim()
+            .to_string()
+    }
+
     fn file(&self, rel: &str) -> PathBuf {
         self.dir.join(rel)
     }
@@ -818,6 +842,12 @@ fn test_integer_widths_via_ct_print_full() {
     type_ids.dedup();
     assert_eq!(type_ids.len(), 4, "each width has its own type");
 
+    // A u64 past i64::MAX is a BigInt, not a negative Int.
+    let top = only_value(&doc, "top");
+    assert_eq!(top["kind"], "BigInt", "u64::MAX must not wrap; got {top}");
+    assert_eq!(top["negative"], false, "{top}");
+    assert_eq!(type_name(&doc, &top), "u64");
+
     let texts: Vec<String> = io_events(&doc).into_iter().map(|(_, t)| t).collect();
     for (text, want) in texts.iter().zip([
         "type=u8 value=255",
@@ -980,6 +1010,23 @@ fn test_generic_function_via_ct_print_full() {
         })
         .collect();
     assert_eq!(args, vec![vec![3, 4], vec![30, 40]]);
+    // `T` is typed by the instantiation the call site names (`add::<u32>`),
+    // not as a register-wide u64.
+    for (frame, ty) in adds.iter().zip(["u32", "u64"]) {
+        for arg in frame["args"].as_array().unwrap() {
+            assert_eq!(
+                type_name(&doc, &arg["value"]),
+                ty,
+                "argument {} of add::<{ty}>",
+                arg["name"]
+            );
+        }
+        assert_eq!(
+            type_name(&doc, &return_of(&doc, &frame["call_key"])),
+            ty,
+            "return of add::<{ty}>"
+        );
+    }
     let returns: Vec<i64> = adds
         .iter()
         .map(|f| int(&return_of(&doc, &f["call_key"])))
@@ -1352,6 +1399,40 @@ fn test_predicate_via_ct_print_full() {
     }
 }
 
+/// A predicate that fails names the failing frame and the reason. FuelVM
+/// forbids `RVRT` in a predicate, so Sway's `revert(7)` ends verification
+/// with a panic; the trace reports it while `check` is the innermost frame.
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_predicate_revert_reports_failing_frame() {
+    let fx = Fixture::new("predicate_revert_test", &[]);
+    let doc = record(&fx);
+
+    let io = io_events_with_metadata(&doc);
+    assert_eq!(io.len(), 1, "one failure event; got {io:?}");
+    let (kind, text, metadata) = &io[0];
+    assert_eq!(kind, "Error", "{io:?}");
+    assert!(metadata.starts_with("FuelPanic"), "{metadata}");
+    assert!(
+        text.contains("ContractInstructionNotAllowed") && text.contains("RVRT"),
+        "the reason names the forbidden revert: {text}"
+    );
+
+    let check = frames_of(&doc, "check");
+    assert_eq!(check.len(), 1);
+    assert_eq!(int_args(check[0]), vec![("amount".into(), 3)]);
+    // The last step before the failure is the revert, in `check`.
+    let all = events(&doc);
+    let at = all.iter().position(|e| e["kind"] == "io").unwrap();
+    let last_step = all[..at]
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "step")
+        .expect("a step before the failure");
+    assert_eq!(last_step["function"], "check");
+    assert_eq!(last_step["line"].as_i64(), Some(fx.main_line("revert(7);")));
+}
+
 // ---------------------------------------------------------------------------
 // Contracts: a driving script calls contracts it names in
 // `[contract-dependencies]`; the recorder builds and deploys them first.
@@ -1715,13 +1796,29 @@ fn test_asset_transfer_via_ct_print_full() {
     );
     assert_eq!(field(burn, "sub_id"), zero_sub_id);
     assert_eq!(field(burn, "val"), "50");
-    // Every event comes from the treasury contract.
-    let contract_ids: Vec<&str> = io
-        .iter()
-        .map(|(_, _, m)| m.split(':').nth(1).unwrap())
-        .collect();
+    // Every event comes from the treasury contract, and the internal
+    // transfer goes to the vault: both ids as `forc contract-id` derives
+    // them, independently of the recorder.
+    let treasury = fx.sibling_contract_id("asset_transfer_contract");
+    let vault = fx.sibling_contract_id("asset_vault_contract");
+    assert_ne!(treasury, vault);
+    for (_, text, metadata) in &io {
+        // The metadata abbreviates the id to `0x` + 8 hex digits + `...`.
+        let id = metadata.split(':').nth(1).unwrap();
+        let prefix = id.strip_suffix("...").unwrap_or(id);
+        assert!(
+            prefix.len() >= 10 && treasury.starts_with(prefix),
+            "event from the treasury {treasury}: {text} / {metadata}"
+        );
+    }
+    let to = field(transfer, "to");
+    let to = to.strip_suffix("...").unwrap_or(&to);
     assert!(
-        contract_ids.windows(2).all(|w| w[0] == w[1]),
-        "{contract_ids:?}"
+        to.len() >= 10 && vault.starts_with(to),
+        "Transfer goes to the vault {vault}; got {transfer}"
+    );
+    assert!(
+        !treasury.starts_with(to),
+        "the abbreviated ids still tell the two contracts apart"
     );
 }

@@ -39,16 +39,20 @@ pub struct ContractCode {
     pub bytecode: Vec<u8>,
     /// The initial storage (`<name>-storage_slots.json`).
     pub storage_slots: Vec<StorageSlot>,
+    /// The deployment salt: the `salt` of the script's
+    /// `[contract-dependencies]` entry, zero when it names none.
+    pub salt: Salt,
 }
 
 impl ContractCode {
     /// The id the contract is deployed under: forc derives a contract
-    /// dependency's `CONTRACT_ID` the same way, with a zero salt.
+    /// dependency's `CONTRACT_ID` the same way, from the code, the initial
+    /// storage and the dependency's salt.
     pub fn id(&self) -> ContractId {
         let contract = Contract::from(self.bytecode.clone());
         let root = contract.root();
         let state_root = Contract::initial_state_root(self.storage_slots.iter());
-        contract.id(&Salt::zeroed(), &root, &state_root)
+        contract.id(&self.salt, &root, &state_root)
     }
 }
 
@@ -85,10 +89,21 @@ impl FuelInterpreter {
         })
     }
 
-    /// Deploy `contracts` (zero salt) before running the script, and make
-    /// each an input of the script transaction so the script can call it.
+    /// Deploy `contracts` (each with its own salt) before running the
+    /// script, and make each an input of the script transaction so the
+    /// script can call it. Contracts with the same id (the same code,
+    /// storage and salt) are one contract, deployed once.
     pub fn with_contracts(mut self, contracts: Vec<ContractCode>) -> Self {
-        self.contracts = contracts;
+        let mut seen = Vec::new();
+        self.contracts = contracts
+            .into_iter()
+            .filter(|c| {
+                let id = c.id();
+                let new = !seen.contains(&id);
+                seen.push(id);
+                new
+            })
+            .collect();
         self
     }
 
@@ -140,23 +155,22 @@ impl FuelInterpreter {
 
         let consensus_params = ConsensusParameters::standard();
         for contract in &self.contracts {
-            let create = TransactionBuilder::create(
-                contract.bytecode.clone().into(),
-                Salt::zeroed(),
-                contract.storage_slots.clone(),
-            )
-            .add_fee_input()
-            .add_contract_created()
-            .finalize()
-            .into_checked(Default::default(), &consensus_params)
-            .map_err(|e| eyre!("failed to check contract deployment: {e:?}"))?
-            .into_ready(
-                0,
-                consensus_params.gas_costs(),
-                consensus_params.fee_params(),
-                None,
-            )
-            .map_err(|e| eyre!("failed to finalize contract deployment: {e:?}"))?;
+            let mut slots = contract.storage_slots.clone();
+            slots.sort();
+            let create =
+                TransactionBuilder::create(contract.bytecode.clone().into(), contract.salt, slots)
+                    .add_fee_input()
+                    .add_contract_created()
+                    .finalize()
+                    .into_checked(Default::default(), &consensus_params)
+                    .map_err(|e| eyre!("failed to check contract deployment: {e:?}"))?
+                    .into_ready(
+                        0,
+                        consensus_params.gas_costs(),
+                        consensus_params.fee_params(),
+                        None,
+                    )
+                    .map_err(|e| eyre!("failed to finalize contract deployment: {e:?}"))?;
             vm.deploy(create)
                 .map_err(|e| eyre!("contract deployment failed: {e:?}"))?;
         }
