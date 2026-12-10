@@ -21,6 +21,18 @@ pub struct AbiSchema {
     pub logged_types: std::collections::HashMap<u64, AbiType>,
     /// The program's `configurable` constants, in declaration order.
     pub configurables: Vec<AbiConfigurable>,
+    /// Each function's typed signature, keyed by name. Only the forc 0.70
+    /// (spec 1.x) ABI carries these.
+    pub signatures: std::collections::HashMap<String, AbiSignature>,
+}
+
+/// A function's parameters and output, as decodable types.
+#[derive(Debug, Clone)]
+pub struct AbiSignature {
+    /// `(name, type)` of each parameter, in order.
+    pub inputs: Vec<(String, AbiType)>,
+    /// The output type.
+    pub output: AbiType,
 }
 
 /// A `configurable` constant of a Sway program.
@@ -142,6 +154,25 @@ impl AbiSchema {
                 logged_types.insert(id, resolver.concrete(cid)?);
             }
         }
+        let mut signatures = std::collections::HashMap::new();
+        for f in doc["functions"].as_array().into_iter().flatten() {
+            let Some(name) = f["name"].as_str() else {
+                continue;
+            };
+            let typed = |v: &serde_json::Value| -> Option<AbiType> {
+                let id = v.as_str().or_else(|| v["concreteTypeId"].as_str())?;
+                resolver.concrete_at(id, 0)
+            };
+            let inputs: Option<Vec<(String, AbiType)>> = f["inputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| Some((i["name"].as_str()?.to_string(), typed(i)?)))
+                .collect();
+            if let (Some(inputs), Some(output)) = (inputs, typed(&f["output"])) {
+                signatures.insert(name.to_string(), AbiSignature { inputs, output });
+            }
+        }
         let mut configurables = Vec::new();
         for c in doc["configurables"].as_array().into_iter().flatten() {
             let (Some(name), Some(cid), Some(offset)) = (
@@ -160,6 +191,7 @@ impl AbiSchema {
         }
 
         Ok(AbiSchema {
+            signatures,
             logged_types,
             configurables,
             program_type: doc["programType"].as_str().unwrap_or_default().to_string(),

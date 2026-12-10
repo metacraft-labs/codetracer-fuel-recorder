@@ -36,9 +36,10 @@ use eyre::{Context, Result};
 
 use codetracer_fuel_recorder::abi_decoder::AbiSchema;
 use codetracer_fuel_recorder::debug_info::ForcDebugInfo;
+use codetracer_fuel_recorder::interpreter::ContractCode;
 use codetracer_fuel_recorder::recorder::FuelRecorder;
 use codetracer_fuel_recorder::replay::{self, ReplayConfig};
-use codetracer_fuel_recorder::source_level::write_disassembly;
+use codetracer_fuel_recorder::source_level::{RecordedContract, write_disassembly};
 use codetracer_fuel_recorder::source_map::SwaySourceMap;
 
 // ---------------------------------------------------------------------------
@@ -326,7 +327,153 @@ fn record(args: RecordArgs) -> Result<()> {
             }
         }
     };
-    record_bytecode(&bytecode_path, Some(&debug_symbols), &out_dir, abi)
+
+    // Contracts the program depends on are built and deployed before it
+    // runs, as forc's `[contract-dependencies]` describe them.
+    let mut contract_builds = Vec::new();
+    let mut contracts = Vec::new();
+    for dir in contract_dependencies(&project_dir)? {
+        let build = tempfile::Builder::new()
+            .prefix("codetracer-fuel-forc-")
+            .tempdir()
+            .context("cannot create a build directory for forc")?;
+        contracts.push(build_contract(&dir, build.path())?);
+        contract_builds.push(build);
+    }
+    if contracts.is_empty() {
+        return record_bytecode(&bytecode_path, Some(&debug_symbols), &out_dir, abi);
+    }
+
+    let bytecode = std::fs::read(&bytecode_path)
+        .with_context(|| format!("failed to read bytecode file: {}", bytecode_path.display()))?;
+    let program_name = bytecode_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fuel-program");
+    let recorder = match abi {
+        Some(abi) => FuelRecorder::with_abi(program_name, &out_dir, abi),
+        None => FuelRecorder::new(program_name, &out_dir),
+    };
+    let debug = ForcDebugInfo::load(&debug_symbols)?;
+    recorder.record_with_contracts(bytecode, &debug, &contracts)?;
+    eprintln!("Trace output written to {}", out_dir.display());
+    Ok(())
+}
+
+/// The project directories of `project_dir`'s `[contract-dependencies]`,
+/// and of theirs, each once, dependencies first.
+///
+/// Only the `name = { path = "..." }` form is read: a contract that comes
+/// from a registry or git has no local source to build here.
+fn contract_dependencies(project_dir: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(dir: &Path, seen: &mut Vec<PathBuf>) -> Result<()> {
+        let toml_path = dir.join("Forc.toml");
+        let toml = std::fs::read_to_string(&toml_path)
+            .with_context(|| format!("cannot read {}", toml_path.display()))?;
+        let mut in_section = false;
+        for line in toml.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_section = line == "[contract-dependencies]";
+                continue;
+            }
+            if !in_section || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some(rel) = line
+                .split_once("path")
+                .and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
+                .and_then(|rest| rest.trim_start().strip_prefix('"'))
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(path, _)| path)
+            else {
+                return Err(eyre::eyre!(
+                    "{}: contract dependency `{line}` has no local `path`; only path \
+                     dependencies can be built and deployed for recording",
+                    toml_path.display()
+                ));
+            };
+            let dep = dir
+                .join(rel)
+                .canonicalize()
+                .with_context(|| format!("contract dependency not found: {rel}"))?;
+            if !seen.contains(&dep) {
+                visit(&dep, seen)?;
+                seen.push(dep);
+            }
+        }
+        Ok(())
+    }
+    let mut seen = Vec::new();
+    visit(project_dir, &mut seen)?;
+    Ok(seen)
+}
+
+/// Build the contract project in `dir` into `out_dir` and load what
+/// recording it needs: code, initial storage, debug symbols and ABI.
+fn build_contract(dir: &Path, out_dir: &Path) -> Result<RecordedContract> {
+    forc_build(dir, out_dir)?;
+    let bin = single_bin_in(out_dir)?;
+    let stem = bin
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let bytecode = std::fs::read(&bin)
+        .with_context(|| format!("failed to read bytecode file: {}", bin.display()))?;
+    let symbols = ForcDebugInfo::discover(&bin).ok_or_else(|| {
+        eyre::eyre!(
+            "forc build of {} produced no debug symbols in {}",
+            dir.display(),
+            out_dir.display()
+        )
+    })?;
+    let debug = ForcDebugInfo::load(&symbols)?;
+    let abi_path = out_dir.join(format!("{stem}-abi.json"));
+    let abi = if abi_path.is_file() {
+        Some(load_abi(&abi_path)?)
+    } else {
+        None
+    };
+    let slots_path = out_dir.join(format!("{stem}-storage_slots.json"));
+    let storage_slots = if slots_path.is_file() {
+        let json = std::fs::read_to_string(&slots_path)
+            .with_context(|| format!("cannot read {}", slots_path.display()))?;
+        parse_storage_slots(&json)
+            .with_context(|| format!("cannot parse {}", slots_path.display()))?
+    } else {
+        Vec::new()
+    };
+    Ok(RecordedContract {
+        code: ContractCode {
+            bytecode,
+            storage_slots,
+        },
+        debug,
+        abi,
+    })
+}
+
+/// Parse forc's `<name>-storage_slots.json`: `[{"key": hex, "value": hex}]`.
+fn parse_storage_slots(json: &str) -> Result<Vec<fuel_tx::StorageSlot>> {
+    let doc: serde_json::Value = serde_json::from_str(json)?;
+    let bytes32 = |v: &serde_json::Value| -> Result<fuel_types::Bytes32> {
+        let text = v
+            .as_str()
+            .ok_or_else(|| eyre::eyre!("expected a hex string, got {v}"))?;
+        text.trim_start_matches("0x")
+            .parse()
+            .map_err(|e| eyre::eyre!("bad storage slot word {text}: {e}"))
+    };
+    doc.as_array()
+        .ok_or_else(|| eyre::eyre!("expected an array of storage slots"))?
+        .iter()
+        .map(|slot| {
+            Ok(fuel_tx::StorageSlot::new(
+                bytes32(&slot["key"])?,
+                bytes32(&slot["value"])?,
+            ))
+        })
+        .collect()
 }
 
 /// Read and parse a Sway ABI JSON file.

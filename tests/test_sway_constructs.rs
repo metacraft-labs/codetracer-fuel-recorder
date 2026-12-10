@@ -21,6 +21,11 @@
 //! variable information, so a logged value, decoded against the ABI's
 //! `loggedTypes`, is the trace's ground truth for a composite value.
 //!
+//! Contract fixtures are a driving script plus the contracts it lists in
+//! `[contract-dependencies]`; the recorder builds and deploys those contracts
+//! into its embedded FuelVM before running the script, as it does for any
+//! project.
+//!
 //! `forc` (0.70.x) and `ct-print` are hard prerequisites: when either is
 //! missing the tests fail with a diagnostic instead of passing vacuously.
 //! FuelLabs ships no Windows build of `forc`, so on Windows these tests are
@@ -1279,4 +1284,370 @@ fn test_panic_receipt_emits_io_error() {
         .map(|a| int(&a["value"]))
         .collect();
     assert_eq!(args, vec![10, 0]);
+}
+
+// ---------------------------------------------------------------------------
+// Contracts: a driving script calls contracts it names in
+// `[contract-dependencies]`; the recorder builds and deploys them first.
+// ---------------------------------------------------------------------------
+
+/// `src/main.sw` of the sibling package `package`.
+fn sibling_main(fx: &Fixture, package: &str) -> PathBuf {
+    fx.dir.parent().unwrap().join(package).join("src/main.sw")
+}
+
+/// `(path, line)` of the steps whose innermost frame is `frame`.
+fn frame_step_locs(doc: &Value, frame: &Value) -> Vec<(PathBuf, i64)> {
+    let first = frame["entry_step"].as_i64().expect("entry_step");
+    let last = frame["exit_step"].as_i64().expect("exit_step");
+    steps(doc)
+        .filter(|s| {
+            let i = s["step_index"].as_i64().unwrap();
+            i >= first
+                && i <= last
+                && s["function"] == frame["function"]
+                && s["depth"] == frame["depth"]
+        })
+        .map(|s| {
+            (
+                PathBuf::from(s["path"].as_str().unwrap()),
+                s["line"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Every value step variable `name` took inside `frame`, in order.
+fn frame_vars(doc: &Value, frame: &Value, name: &str) -> Vec<Value> {
+    let first = frame["entry_step"].as_i64().expect("entry_step");
+    let last = frame["exit_step"].as_i64().expect("exit_step");
+    steps(doc)
+        .filter(|s| {
+            let i = s["step_index"].as_i64().unwrap();
+            i >= first && i <= last && s["depth"] == frame["depth"]
+        })
+        .flat_map(|s| s["vars"].as_array().into_iter().flatten())
+        .filter(|v| v["varname"] == name)
+        .map(|v| v["value"].clone())
+        .collect()
+}
+
+/// `(name, value)` of a frame's call arguments.
+fn args_of(frame: &Value) -> Vec<(String, Value)> {
+    frame["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| {
+            (
+                a["varname"].as_str().unwrap().to_string(),
+                a["value"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// Integer call arguments as `(name, value)`.
+fn int_args(frame: &Value) -> Vec<(String, i64)> {
+    args_of(frame)
+        .into_iter()
+        .map(|(n, v)| (n, int(&v)))
+        .collect()
+}
+
+/// An `Address` value: a struct holding the 32 bytes `hex`.
+fn assert_address(v: &Value, doc: &Value, hex: &str, what: &str) {
+    assert_eq!(v["kind"], "Struct", "{what} must be a Struct; got {v}");
+    assert_eq!(type_name(doc, v), "struct std::address::Address", "{what}");
+    let fields = v["field_values"].as_array().expect("field_values");
+    assert_eq!(fields.len(), 1, "Address has one field (bits); got {v}");
+    assert_bytes32(&fields[0], hex, what);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_contract_abi_dispatch_via_ct_print_full() {
+    let fx = Fixture::new(
+        "contract_abi_dispatch_test",
+        &["contract_abi_dispatch_contract"],
+    );
+    let contract = sibling_main(&fx, "contract_abi_dispatch_contract");
+    let doc = record(&fx);
+
+    // One frame per ABI method called, named as the contract's ABI names
+    // the method.
+    let add = frames_of(&doc, "add");
+    let sub = frames_of(&doc, "sub");
+    assert_eq!((add.len(), sub.len()), (1, 1), "one call of each method");
+    assert_eq!(int_args(add[0]), vec![("a".into(), 20), ("b".into(), 22)]);
+    assert_eq!(int_args(sub[0]), vec![("a".into(), 50), ("b".into(), 8)]);
+    assert_eq!(int(&return_of(&doc, &add[0]["call_key"])), 42);
+    assert_eq!(int(&return_of(&doc, &sub[0]["call_key"])), 42);
+
+    // Inside each method the steps are the contract's own source lines.
+    for (frame, body) in [
+        (add[0], "let sum = a + b;"),
+        (sub[0], "let difference = a - b;"),
+    ] {
+        let locs = frame_step_locs(&doc, frame);
+        assert!(!locs.is_empty(), "{} has steps", frame["function"]);
+        assert!(
+            locs.iter().all(|(p, _)| same_file(p, &contract)),
+            "every step of {} is in the contract source; got {locs:?}",
+            frame["function"]
+        );
+        assert!(
+            locs.iter().any(|(_, l)| *l == fx.line_of(&contract, body)),
+            "a step on `{body}`; got {locs:?}"
+        );
+    }
+    assert_eq!(int(&only_value(&doc, "sum")), 42);
+    assert_eq!(int(&only_value(&doc, "difference")), 42);
+    // Back in the script, the results land on its locals.
+    assert_eq!(int(&only_value(&doc, "total")), 42);
+    assert_eq!(int(&only_value(&doc, "rest")), 42);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_storage_block_via_ct_print_full() {
+    let fx = Fixture::new("storage_block_test", &["storage_block_contract"]);
+    let contract = sibling_main(&fx, "storage_block_contract");
+    let doc = record(&fx);
+
+    let increments = frames_of(&doc, "increment");
+    assert_eq!(increments.len(), 2);
+    let body = vec![
+        fx.line_of(&contract, "let current: u64 = storage.counter.read();"),
+        fx.line_of(&contract, "let next: u64 = current + by;"),
+        fx.line_of(&contract, "storage.counter.write(next);"),
+    ];
+    for (frame, by, current, next) in [(increments[0], 5, 0, 5), (increments[1], 7, 5, 12)] {
+        assert_eq!(
+            frame_step_lines(&doc, frame),
+            body,
+            "the storage read, the sum and the storage write are steps"
+        );
+        assert_eq!(int_args(frame), vec![("by".into(), by)]);
+        // The value read from storage, and the one written back.
+        let currents: Vec<i64> = frame_vars(&doc, frame, "current").iter().map(int).collect();
+        assert_eq!(currents, vec![current], "storage.counter.read()");
+        let nexts: Vec<i64> = frame_vars(&doc, frame, "next").iter().map(int).collect();
+        assert_eq!(nexts, vec![next]);
+        assert_eq!(int(&return_of(&doc, &frame["call_key"])), next);
+    }
+    // The written value persists across calls: `get` reads it back.
+    let get = frames_of(&doc, "get");
+    assert_eq!(get.len(), 1);
+    assert_eq!(int(&return_of(&doc, &get[0]["call_key"])), 12);
+    // The second storage field keeps its declared initial value.
+    let owner = frames_of(&doc, "owner");
+    assert_eq!(owner.len(), 1);
+    assert_address(
+        &return_of(&doc, &owner[0]["call_key"]),
+        &doc,
+        &"05".repeat(32),
+        "owner",
+    );
+    assert_eq!(int(&only_value(&doc, "last")), 12);
+}
+
+/// A storage field surfaces as a typed storage cell (slot key and value).
+#[test]
+#[ignore = "the recorder has no storage-cell decoder: forc 0.70.3 debug symbols do not map \
+            storage slots to storage fields, so reads and writes surface only through the \
+            locals and return values they produce"]
+fn test_storage_block_storage_cells_are_typed() {
+    let fx = Fixture::new("storage_block_test", &["storage_block_contract"]);
+    let doc = record(&fx);
+    let cells = var_values(&doc, "storage.counter");
+    assert!(!cells.is_empty(), "storage.counter is a step variable");
+    for cell in &cells {
+        assert_eq!(cell["kind"], "Struct");
+        assert_eq!(type_name(&doc, cell), "StorageCell");
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_storage_map_via_ct_print_full() {
+    let fx = Fixture::new("storage_map_test", &["storage_map_contract"]);
+    let contract = sibling_main(&fx, "storage_map_contract");
+    let doc = record(&fx);
+
+    let alice = "01".repeat(32);
+    let bob = "02".repeat(32);
+    let deposits = frames_of(&doc, "deposit");
+    assert_eq!(deposits.len(), 3);
+    let insert = fx.line_of(&contract, "storage.balances.insert(who, after);");
+    for (frame, who, amount, before, after) in [
+        (deposits[0], &alice, 30, 0, 30),
+        (deposits[1], &alice, 12, 30, 42),
+        (deposits[2], &bob, 5, 0, 5),
+    ] {
+        let args = args_of(frame);
+        assert_eq!(args.len(), 2, "who, amount");
+        assert_eq!(args[0].0, "who");
+        assert_address(&args[0].1, &doc, who, "who");
+        assert_eq!((args[1].0.as_str(), int(&args[1].1)), ("amount", amount));
+        let befores: Vec<i64> = frame_vars(&doc, frame, "before").iter().map(int).collect();
+        assert_eq!(befores, vec![before], "the map's value for the key, read");
+        assert!(
+            frame_step_lines(&doc, frame).contains(&insert),
+            "the insert is a step"
+        );
+        assert_eq!(int(&return_of(&doc, &frame["call_key"])), after);
+    }
+    // Inserted values round-trip by key.
+    let reads = frames_of(&doc, "balance_of");
+    assert_eq!(reads.len(), 1);
+    assert_address(&args_of(reads[0])[0].1, &doc, &alice, "balance_of(who)");
+    assert_eq!(int(&return_of(&doc, &reads[0]["call_key"])), 42);
+    assert_eq!(int(&only_value(&doc, "read_back")), 42);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_storage_vec_via_ct_print_full() {
+    let fx = Fixture::new("storage_vec_test", &["storage_vec_contract"]);
+    let doc = record(&fx);
+
+    let pushes = frames_of(&doc, "push");
+    assert_eq!(pushes.len(), 3);
+    for (i, (frame, value)) in pushes.iter().zip([11, 22, 33]).enumerate() {
+        assert_eq!(int_args(frame), vec![("value".into(), value)]);
+        let lengths: Vec<i64> = frame_vars(&doc, frame, "length").iter().map(int).collect();
+        let len = i as i64 + 1;
+        assert_eq!(lengths, vec![len], "len() after push {len}");
+        assert_eq!(int(&return_of(&doc, &frame["call_key"])), len);
+    }
+    let pop = frames_of(&doc, "pop");
+    assert_eq!(pop.len(), 1);
+    let top = return_of(&doc, &pop[0]["call_key"]);
+    assert_eq!(top["kind"], "Variant", "pop returns an Option; got {top}");
+    assert_eq!(type_name(&doc, &top), "enum std::option::Option<u64>");
+    assert_eq!(top["discriminator"], "Some");
+    assert_eq!(int(&top["contents"]), 33, "the last value pushed");
+    let len = frames_of(&doc, "len");
+    assert_eq!(len.len(), 1);
+    assert_eq!(
+        int(&return_of(&doc, &len[0]["call_key"])),
+        2,
+        "after the pop"
+    );
+    assert_eq!(int(&only_value(&doc, "remaining")), 2);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_cross_contract_call_real_sway_via_ct_print_full() {
+    let fx = Fixture::new(
+        "cross_contract_call_test",
+        &["cross_contract_caller", "cross_contract_callee"],
+    );
+    let caller = sibling_main(&fx, "cross_contract_caller");
+    let callee = sibling_main(&fx, "cross_contract_callee");
+    let doc = record(&fx);
+
+    let forward = frames_of(&doc, "forward");
+    let add = frames_of(&doc, "add");
+    assert_eq!((forward.len(), add.len()), (1, 1));
+    let (forward, add) = (forward[0], add[0]);
+    // The callee's frame is nested in the caller's.
+    assert_eq!(
+        add["depth"].as_i64().unwrap(),
+        forward["depth"].as_i64().unwrap() + 1
+    );
+    assert!(
+        add["entry_step"].as_i64() > forward["entry_step"].as_i64()
+            && add["exit_step"].as_i64() <= forward["exit_step"].as_i64(),
+        "add runs inside forward"
+    );
+    assert_eq!(int_args(forward), vec![("a".into(), 19), ("b".into(), 2)]);
+    assert_eq!(int_args(add), vec![("a".into(), 19), ("b".into(), 2)]);
+
+    // The source switches to the callee on its first step, and back.
+    let add_locs = frame_step_locs(&doc, add);
+    assert!(!add_locs.is_empty());
+    assert!(
+        add_locs.iter().all(|(p, _)| same_file(p, &callee)),
+        "add's steps are in the callee; got {add_locs:?}"
+    );
+    assert_eq!(add_locs[0].1, fx.line_of(&callee, "let sum = a + b;"));
+    let forward_lines: Vec<i64> = frame_step_locs(&doc, forward)
+        .into_iter()
+        .filter(|(p, _)| same_file(p, &caller))
+        .map(|(_, l)| l)
+        .collect();
+    assert!(forward_lines.contains(&fx.line_of(&caller, "let result = adder.add(a, b);")));
+    assert!(forward_lines.contains(&fx.line_of(&caller, "result * 2")));
+
+    // ABI-decoded returns at both levels.
+    assert_eq!(int(&return_of(&doc, &add["call_key"])), 21);
+    assert_eq!(int(&return_of(&doc, &forward["call_key"])), 42);
+    assert_eq!(int(&only_value(&doc, "result")), 21);
+    assert_eq!(int(&only_value(&doc, "doubled")), 42);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_asset_transfer_via_ct_print_full() {
+    let fx = Fixture::new(
+        "asset_transfer_test",
+        &["asset_transfer_contract", "asset_vault_contract"],
+    );
+    let doc = record(&fx);
+
+    let methods: Vec<String> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["depth"].as_i64() > Some(1))
+        .map(|e| e["function"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["mint_coins", "send_coins", "store_coins", "burn_coins"]
+    );
+
+    let io = io_events_with_metadata(&doc);
+    let kinds: Vec<&str> = io
+        .iter()
+        .map(|(_, _, m)| m.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["FuelMint", "FuelTransferOut", "FuelTransfer", "FuelBurn"],
+        "one event per asset receipt, in order; got {io:?}"
+    );
+    let field = |text: &str, key: &str| -> String {
+        text.split_whitespace()
+            .find_map(|w| w.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key}= in {text}"))
+            .to_string()
+    };
+    let zero_sub_id = format!("0x{}", "00".repeat(32));
+    let (mint, out, transfer, burn) = (&io[0].1, &io[1].1, &io[2].1, &io[3].1);
+    assert_eq!(field(mint, "sub_id"), zero_sub_id);
+    assert_eq!(field(mint, "val"), "100");
+    assert_eq!(field(out, "amount"), "30");
+    assert!(
+        field(out, "to").starts_with("0x03030303"),
+        "TransferOut goes to the recipient address; got {out}"
+    );
+    assert_eq!(field(transfer, "amount"), "20");
+    assert_eq!(
+        field(out, "asset_id"),
+        field(transfer, "asset_id"),
+        "both transfers move the minted asset"
+    );
+    assert_eq!(field(burn, "sub_id"), zero_sub_id);
+    assert_eq!(field(burn, "val"), "50");
+    // Every event comes from the treasury contract.
+    let contract_ids: Vec<&str> = io
+        .iter()
+        .map(|(_, _, m)| m.split(':').nth(1).unwrap())
+        .collect();
+    assert!(
+        contract_ids.windows(2).all(|w| w[0] == w[1]),
+        "{contract_ids:?}"
+    );
 }

@@ -12,6 +12,10 @@
 //!   `JAL` that saves a return address (`jal $$reta $pc imm`), and the frame
 //!   ends when execution arrives at that return address. The callee's first
 //!   instruction is mapped to its declaration, which names the frame.
+//! * **Contract calls** (`CALL`) open a frame named after the ABI method in
+//!   the call's encoded method name, with its arguments decoded against the
+//!   callee's ABI; the contract's own debug symbols map its steps, and its
+//!   `ret`/`retd` ends the frame with the `ReturnData` value decoded.
 //! * **Locals** are not recorded: forc's debug symbols carry no variable
 //!   names or locations, and machine registers are not source variables.
 //!
@@ -28,10 +32,12 @@ use eyre::{Context, Result, eyre};
 use fuel_asm::{Instruction, RawInstruction, RegId};
 use fuel_tx::Receipt;
 
-use crate::abi_decoder::{AbiValue, decode_value, decode_value_prefix};
+use crate::abi_decoder::{AbiSchema, AbiType, AbiValue, decode_value, decode_value_prefix};
 use crate::debug_info::{ForcDebugInfo, SourceLoc};
-use crate::interpreter::FuelInterpreter;
+use crate::interpreter::{ContractCode, FuelInterpreter};
 use crate::recorder::{FuelRecorder, emit_receipt_special_event, emit_typed_log_data_event};
+use fuel_types::ContractId;
+use fuel_vm::consts::VM_MAX_RAM;
 
 /// FuelVM ABI registers emitted by `forc 0.70.x`:
 /// - `$$arg0..$$arg5` = registers 58 down to 53
@@ -155,6 +161,12 @@ struct Frame {
     /// The line of this frame's latest step while no log receipt has been
     /// named from it yet: a `log(<name>)` line names one receipt at most.
     log_line: Option<(PathBuf, u32)>,
+    /// For a contract method's frame: the contract and the method's output
+    /// type, decoded from the `ReturnData` receipt it returns with.
+    contract_return: Option<(ContractId, AbiType)>,
+    /// Whether this frame is a contract call: the callee's `ret`/`retd`
+    /// ends it together with every frame the callee left open.
+    contract_call: bool,
 }
 
 impl Frame {
@@ -167,6 +179,8 @@ impl Frame {
             pending_params: Vec::new(),
             locals: Vec::new(),
             log_line: None,
+            contract_return: None,
+            contract_call: false,
         }
     }
 }
@@ -611,9 +625,83 @@ impl ValueTypes {
     }
 }
 
+/// A contract the recorded script calls: its code, deployed before the
+/// script runs, and the forc build outputs that describe it.
+pub struct RecordedContract {
+    pub code: ContractCode,
+    pub debug: ForcDebugInfo,
+    pub abi: Option<AbiSchema>,
+}
+
+/// A contract call whose callee has not executed yet.
+struct PendingContractCall {
+    return_addr: u64,
+    contract: ContractId,
+    method: String,
+    args: Vec<(String, AbiValue)>,
+}
+
+/// Read the `CALL` parameters at `base` (contract id, then the two call
+/// parameters): Sway's encoding-v1 `contract_call` passes the encoded
+/// method name in the first and the encoded argument tuple in the second.
+fn read_contract_call(
+    memory: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+    base: u64,
+    contracts: &HashMap<ContractId, &RecordedContract>,
+) -> Option<(ContractId, String, Vec<(String, AbiValue)>)> {
+    let word = |b: &[u8]| -> Option<u64> { Some(u64::from_be_bytes(b.try_into().ok()?)) };
+    let head = memory(base, 48)?;
+    let id = ContractId::from(<[u8; 32]>::try_from(&head[..32]).ok()?);
+    let method_ptr = word(&head[32..40])?;
+    let args_ptr = word(&head[40..48])?;
+    let len = usize::try_from(word(&memory(method_ptr, 8)?)?).ok()?;
+    let method = String::from_utf8(memory(method_ptr + 8, len)?).ok()?;
+    let signature = contracts
+        .get(&id)?
+        .abi
+        .as_ref()
+        .and_then(|abi| abi.signatures.get(&method));
+    let args = signature
+        .and_then(|sig| {
+            let tuple = AbiType::Tuple(sig.inputs.iter().map(|(_, t)| t.clone()).collect());
+            // The argument bytes run to an unknown end: read a window,
+            // up to the end of VM memory (the heap, where they usually
+            // are, ends there).
+            let window = VM_MAX_RAM.checked_sub(args_ptr)?.min(4096) as usize;
+            let bytes = memory(args_ptr, window)?;
+            match decode_value_prefix(&tuple, &bytes)? {
+                AbiValue::Tuple(_, items) => Some(
+                    sig.inputs
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .zip(items)
+                        .collect(),
+                ),
+                _ => None,
+            }
+        })
+        .unwrap_or_default();
+    Some((id, method, args))
+}
+
 impl FuelRecorder {
     /// Record `bytecode` at source level using forc's debug symbols.
     pub fn record_with_debug_info(&self, bytecode: Vec<u8>, debug: &ForcDebugInfo) -> Result<()> {
+        self.record_with_contracts(bytecode, debug, &[])
+    }
+
+    /// Record a script that calls `contracts`, at source level: each
+    /// contract is deployed first, and its steps are mapped with its own
+    /// debug symbols. A call into a contract is a frame named after the
+    /// ABI method it calls.
+    pub fn record_with_contracts(
+        &self,
+        bytecode: Vec<u8>,
+        debug: &ForcDebugInfo,
+        contracts: &[RecordedContract],
+    ) -> Result<()> {
+        let by_id: HashMap<ContractId, &RecordedContract> =
+            contracts.iter().map(|c| (c.code.id(), c)).collect();
         let entry = debug
             .first()
             .cloned()
@@ -645,7 +733,8 @@ impl FuelRecorder {
             })
             .collect();
 
-        let interp = FuelInterpreter::new(bytecode)?;
+        let interp = FuelInterpreter::new(bytecode)?
+            .with_contracts(contracts.iter().map(|c| c.code.clone()).collect());
         let mut names = FunctionNames::default();
         // The top-level frame ends when the script does.
         let mut top = Frame::new(u64::MAX, ReturnKind::Unit, false);
@@ -653,6 +742,9 @@ impl FuelRecorder {
         let mut frames: Vec<Frame> = vec![top];
         // Return address of a call whose callee has not executed yet.
         let mut pending_call: Option<u64> = None;
+        let mut pending_contract_call: Option<PendingContractCall> = None;
+        // Set when a contract executed `ret`/`retd`: its call has ended.
+        let mut contract_returned = false;
         let mut prev_receipt_count = 0usize;
 
         let outcome = interp.run_with_memory(|step, memory| {
@@ -660,19 +752,39 @@ impl FuelRecorder {
             let index = (step.pc / 4) as usize;
 
             for receipt in &step.receipts[prev_receipt_count..] {
-                self.emit_receipt(&mut writer, &types, &mut names, &mut frames, receipt);
+                self.emit_receipt(
+                    &mut writer,
+                    &types,
+                    &mut names,
+                    &mut frames,
+                    &by_id,
+                    receipt,
+                );
             }
             prev_receipt_count = step.receipts.len();
 
             // Returns: execution arrived back at an open frame's return
-            // address.
-            while frames.len() > 1 && frames.last().is_some_and(|f| f.return_addr == abs_pc) {
+            // address, or a contract returned to its caller (closing every
+            // frame it still had open).
+            let mut unwinding =
+                std::mem::take(&mut contract_returned) && frames.iter().any(|f| f.contract_call);
+            while frames.len() > 1
+                && (unwinding || frames.last().is_some_and(|f| f.return_addr == abs_pc))
+            {
                 let popped = frames.pop().unwrap();
+                if popped.contract_call {
+                    unwinding = false;
+                }
                 if !popped.hidden {
                     let ret_raw = step.registers[REG_RETV];
-                    let ret_val = match popped.return_kind {
-                        ReturnKind::Unit | ReturnKind::Other => NONE_VALUE,
-                        ReturnKind::Scalar(s) => types.scalar(&mut writer, s, ret_raw),
+                    let ret_val = match (&popped.contract_return, popped.return_kind) {
+                        (Some((id, output)), _) => {
+                            contract_return_value(&step.receipts, id, output)
+                                .map(|v| types.abi(&mut writer, &v))
+                                .unwrap_or(NONE_VALUE)
+                        }
+                        (None, ReturnKind::Unit | ReturnKind::Other) => NONE_VALUE,
+                        (None, ReturnKind::Scalar(s)) => types.scalar(&mut writer, s, ret_raw),
                     };
                     TraceWriter::register_return(&mut writer, ret_val);
                     if let Some(caller) = frames.last_mut() {
@@ -683,7 +795,51 @@ impl FuelRecorder {
                 }
             }
 
-            let loc = debug.lookup(index);
+            // The script's own code, or a deployed contract's.
+            let context_debug = if step.contract == ContractId::zeroed() {
+                Some(debug)
+            } else {
+                by_id.get(&step.contract).map(|c| &c.debug)
+            };
+            let loc = context_debug.and_then(|d| d.lookup(index));
+
+            // A contract call: this is the first instruction of the callee.
+            if let Some(call) = pending_contract_call.take() {
+                let decl = by_id
+                    .get(&call.contract)
+                    .and_then(|c| c.debug.first())
+                    .and_then(|first| {
+                        let needle = format!("fn {}(", call.method);
+                        let line = names
+                            .lines_for(&first.path)?
+                            .iter()
+                            .position(|l| l.contains(&needle))?;
+                        Some((first.path.clone(), line as u32 + 1))
+                    });
+                let (decl_path, decl_line) =
+                    decl.unwrap_or_else(|| (entry.path.clone(), entry.line));
+                let fn_id = TraceWriter::ensure_function_id(
+                    &mut writer,
+                    &call.method,
+                    &decl_path,
+                    Line(decl_line as i64),
+                );
+                let mut pending_params = Vec::new();
+                for (name, value) in &call.args {
+                    let val = types.abi(&mut writer, value);
+                    writer.arg(name, val.clone());
+                    pending_params.push((name.clone(), val));
+                }
+                TraceWriter::register_call(&mut writer, fn_id, vec![]);
+                let mut frame = Frame::new(call.return_addr, ReturnKind::Other, false);
+                frame.pending_params = pending_params;
+                frame.contract_call = true;
+                frame.contract_return = by_id
+                    .get(&call.contract)
+                    .and_then(|c| c.abi.as_ref()?.signatures.get(&call.method))
+                    .map(|sig| (call.contract, sig.output.clone()));
+                frames.push(frame);
+            }
 
             // Calls: the previous instruction was a call, so this is the
             // callee's entry.
@@ -746,7 +902,24 @@ impl FuelRecorder {
             let top_return = frames.last().map(|f| f.return_addr).unwrap_or(u64::MAX);
             let leaves_frame = match &step.instruction {
                 // `ret` / `retd` end the script.
-                Some(Instruction::RET(_)) | Some(Instruction::RETD(_)) => true,
+                Some(Instruction::RET(_)) | Some(Instruction::RETD(_)) => {
+                    contract_returned = step.contract != ContractId::zeroed();
+                    true
+                }
+                Some(Instruction::CALL(call)) => {
+                    let (params, ..) = call.unpack();
+                    let base = step.registers[params.to_u8() as usize];
+                    if let Some((contract, method, args)) = read_contract_call(memory, base, &by_id)
+                    {
+                        pending_contract_call = Some(PendingContractCall {
+                            return_addr: abs_pc + 4,
+                            contract,
+                            method,
+                            args,
+                        });
+                    }
+                    false
+                }
                 // `jal $zero $$reta 0` is a function return.
                 Some(Instruction::JAL(jal)) => {
                     let (ret_addr, target, offset) = jal.unpack();
@@ -852,7 +1025,14 @@ impl FuelRecorder {
                 Receipt::Return { .. }
                 | Receipt::ReturnData { .. }
                 | Receipt::ScriptResult { .. } => {}
-                _ => self.emit_receipt(&mut writer, &types, &mut names, &mut frames, receipt),
+                _ => self.emit_receipt(
+                    &mut writer,
+                    &types,
+                    &mut names,
+                    &mut frames,
+                    &by_id,
+                    receipt,
+                ),
             }
         }
 
@@ -884,18 +1064,22 @@ impl FuelRecorder {
         types: &ValueTypes,
         names: &mut FunctionNames,
         frames: &mut [Frame],
+        contracts: &HashMap<ContractId, &RecordedContract>,
         receipt: &Receipt,
     ) {
         let decoded = match receipt {
             Receipt::LogData {
+                id,
                 rb,
                 data: Some(data),
                 ..
-            } => self
-                .abi
-                .as_ref()
-                .and_then(|abi| abi.logged_types.get(rb))
-                .and_then(|ty| Some((ty, decode_value(ty, data)?))),
+            } => if *id == ContractId::zeroed() {
+                self.abi.as_ref()
+            } else {
+                contracts.get(id).and_then(|c| c.abi.as_ref())
+            }
+            .and_then(|abi| abi.logged_types.get(rb))
+            .and_then(|ty| Some((ty, decode_value(ty, data)?))),
             _ => None,
         };
         let Some((ty, value)) = decoded else {
@@ -920,6 +1104,35 @@ impl FuelRecorder {
             let record = types.abi(writer, &value);
             TraceWriter::register_variable_with_full_value(writer, &name, record);
         }
+    }
+}
+
+/// The value contract `id` returned with: its latest `ReturnData` receipt
+/// decoded as `output`, or its latest `Return` for a word-sized output.
+fn contract_return_value(
+    receipts: &[Receipt],
+    id: &ContractId,
+    output: &AbiType,
+) -> Option<AbiValue> {
+    receipts.iter().rev().find_map(|r| match r {
+        Receipt::ReturnData {
+            id: rid,
+            data: Some(data),
+            ..
+        } if rid == id => decode_value(output, data),
+        Receipt::Return { id: rid, val, .. } if rid == id => {
+            decode_value(output, &val.to_be_bytes()[8 - output_width(output)?..])
+        }
+        _ => None,
+    })
+}
+
+/// The byte width of a word-sized ABI type.
+fn output_width(ty: &AbiType) -> Option<usize> {
+    match ty {
+        AbiType::Bool => Some(1),
+        AbiType::UInt(bits @ (8 | 16 | 32 | 64)) => Some(usize::from(*bits) / 8),
+        _ => None,
     }
 }
 

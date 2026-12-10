@@ -1,0 +1,10 @@
+[project]
+authors = ["CodeTracer"]
+entry = "main.sw"
+license = "Apache-2.0"
+name = "storage_map_test"
+
+[dependencies]
+
+[contract-dependencies]
+storage_map_contract = { path = "../storage_map_contract" }

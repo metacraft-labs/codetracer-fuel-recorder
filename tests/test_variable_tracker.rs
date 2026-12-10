@@ -17,6 +17,7 @@ fn make_step(instruction: fuel_asm::Instruction, registers: &[u64; 64], pc: u64)
         registers: registers.to_vec(),
         receipts: vec![],
         instruction: Some(instruction),
+        contract: Default::default(),
     }
 }
 

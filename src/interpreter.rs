@@ -5,7 +5,11 @@
 
 use eyre::{Result, eyre};
 use fuel_asm::{Instruction, RawInstruction, RegId};
-use fuel_tx::{ConsensusParameters, Receipt, TransactionBuilder};
+use fuel_tx::{
+    ConsensusParameters, Contract, Input, Output, Receipt, StorageSlot, TransactionBuilder,
+    TxPointer, UtxoId,
+};
+use fuel_types::{Bytes32, ContractId, Salt};
 use fuel_vm::interpreter::{Interpreter, Memory, NotSupportedEcal};
 use fuel_vm::prelude::*;
 
@@ -19,6 +23,33 @@ pub struct StepState {
     pub receipts: Vec<Receipt>,
     /// The current instruction at this step (if readable).
     pub instruction: Option<Instruction>,
+    /// The contract whose code is executing: zero for the script itself.
+    /// `pc` is relative to the start of that contract's code.
+    pub contract: ContractId,
+}
+
+/// Variable outputs a script calling contracts gets, one per coin
+/// transfer to an address it may make.
+const VARIABLE_OUTPUTS: usize = 4;
+
+/// A contract deployed before the script runs, so the script can call it.
+#[derive(Debug, Clone)]
+pub struct ContractCode {
+    /// The contract bytecode (`<name>.bin`).
+    pub bytecode: Vec<u8>,
+    /// The initial storage (`<name>-storage_slots.json`).
+    pub storage_slots: Vec<StorageSlot>,
+}
+
+impl ContractCode {
+    /// The id the contract is deployed under: forc derives a contract
+    /// dependency's `CONTRACT_ID` the same way, with a zero salt.
+    pub fn id(&self) -> ContractId {
+        let contract = Contract::from(self.bytecode.clone());
+        let root = contract.root();
+        let state_root = Contract::initial_state_root(self.storage_slots.iter());
+        contract.id(&Salt::zeroed(), &root, &state_root)
+    }
 }
 
 /// Wrapper around the FuelVM interpreter that supports single-stepping
@@ -26,6 +57,8 @@ pub struct StepState {
 pub struct FuelInterpreter {
     /// The raw bytecode to execute as a script.
     bytecode: Vec<u8>,
+    /// Contracts deployed before the script runs.
+    contracts: Vec<ContractCode>,
 }
 
 /// Read the next instruction from the interpreter's memory at the current PC.
@@ -46,7 +79,17 @@ impl FuelInterpreter {
         if bytecode.is_empty() {
             return Err(eyre!("bytecode is empty"));
         }
-        Ok(Self { bytecode })
+        Ok(Self {
+            bytecode,
+            contracts: Vec::new(),
+        })
+    }
+
+    /// Deploy `contracts` (zero salt) before running the script, and make
+    /// each an input of the script transaction so the script can call it.
+    pub fn with_contracts(mut self, contracts: Vec<ContractCode>) -> Self {
+        self.contracts = contracts;
+        self
     }
 
     /// Execute the program with single-stepping, calling `callback` at each step.
@@ -96,10 +139,58 @@ impl FuelInterpreter {
         vm.set_single_stepping(true);
 
         let consensus_params = ConsensusParameters::standard();
-        let tx = TransactionBuilder::script(self.bytecode.clone(), vec![])
+        for contract in &self.contracts {
+            let create = TransactionBuilder::create(
+                contract.bytecode.clone().into(),
+                Salt::zeroed(),
+                contract.storage_slots.clone(),
+            )
+            .add_fee_input()
+            .add_contract_created()
+            .finalize()
+            .into_checked(Default::default(), &consensus_params)
+            .map_err(|e| eyre!("failed to check contract deployment: {e:?}"))?
+            .into_ready(
+                0,
+                consensus_params.gas_costs(),
+                consensus_params.fee_params(),
+                None,
+            )
+            .map_err(|e| eyre!("failed to finalize contract deployment: {e:?}"))?;
+            vm.deploy(create)
+                .map_err(|e| eyre!("contract deployment failed: {e:?}"))?;
+        }
+
+        let mut builder = TransactionBuilder::script(self.bytecode.clone(), vec![]);
+        builder
             .script_gas_limit(1_000_000)
             .maturity(Default::default())
-            .add_fee_input()
+            .add_fee_input();
+        for (i, contract) in self.contracts.iter().enumerate() {
+            builder.add_input(Input::contract(
+                UtxoId::new(Bytes32::zeroed(), i as u16),
+                Bytes32::zeroed(),
+                Bytes32::zeroed(),
+                TxPointer::default(),
+                contract.id(),
+            ));
+        }
+        for i in 0..self.contracts.len() {
+            // Input 0 is the fee coin; the contracts follow it.
+            builder.add_output(Output::contract(
+                i as u16 + 1,
+                Bytes32::zeroed(),
+                Bytes32::zeroed(),
+            ));
+        }
+        if !self.contracts.is_empty() {
+            // Room for coins a contract sends to an address (`TransferOut`):
+            // the VM fills a variable output per transfer.
+            for _ in 0..VARIABLE_OUTPUTS {
+                builder.add_output(Output::variable(Default::default(), 0, Default::default()));
+            }
+        }
+        let tx = builder
             .finalize()
             .into_checked(Default::default(), &consensus_params)
             .map_err(|e| eyre!("failed to check tx: {e:?}"))?
@@ -134,6 +225,7 @@ impl FuelInterpreter {
                             registers,
                             receipts,
                             instruction,
+                            contract: *bp.contract(),
                         };
 
                         let memory = |addr: u64, len: usize| -> Option<Vec<u8>> {
