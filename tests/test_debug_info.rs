@@ -56,7 +56,7 @@ fn elf_object(sections: &[(&str, Vec<u8>)]) -> Vec<u8> {
     }
     let shstrtab_offset = EHDR + body.len();
     body.extend_from_slice(&shstrtab);
-    while (EHDR + body.len()) % 8 != 0 {
+    while !(EHDR + body.len()).is_multiple_of(8) {
         body.push(0);
     }
     let shoff = EHDR + body.len();
