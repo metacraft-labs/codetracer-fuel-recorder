@@ -414,16 +414,13 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> 
             };
             let salt = match field("salt") {
                 None => fuel_types::Salt::zeroed(),
-                Some(text) => text
-                    .strip_prefix("0x")
-                    .unwrap_or(text)
-                    .parse()
-                    .map_err(|e| {
-                        eyre::eyre!(
-                            "{}: contract dependency `{name}` has a bad salt `{text}`: {e}",
-                            toml_path.display()
-                        )
-                    })?,
+                // fuel-types' parser takes one optional `0x` itself.
+                Some(text) => text.parse().map_err(|e| {
+                    eyre::eyre!(
+                        "{}: contract dependency `{name}` has a bad salt `{text}`: {e}",
+                        toml_path.display()
+                    )
+                })?,
             };
             let dep = ContractDependency {
                 dir: dir
@@ -513,7 +510,15 @@ fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, S
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
                 'r' => out.push('\r'),
-                'u' | 'U' => return None,
+                // `\uXXXX` / `\UXXXXXXXX`: a Unicode scalar value.
+                u @ ('u' | 'U') => {
+                    let len = if u == 'u' { 4 } else { 8 };
+                    let digits: String = chars.by_ref().take(len).collect();
+                    if digits.len() != len {
+                        return None;
+                    }
+                    out.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+                }
                 other => out.push(other),
             }
         }
@@ -563,15 +568,21 @@ fn parse_contract_dependencies(toml: &str) -> Result<Vec<(String, Vec<(String, S
             continue;
         }
         if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            let header = header.trim();
-            section = if header == "contract-dependencies" {
-                Section::Inline
-            } else if let Some(name) = header.strip_prefix("contract-dependencies.") {
-                let name = unquote(name).unwrap_or_else(|| name.trim().to_string());
-                entries.push((name, Vec::new()));
-                Section::Table(entries.len() - 1)
-            } else {
-                Section::Other
+            // A header's dotted key may space its dots and quote its parts.
+            let parts: Vec<String> = split_outside_strings(header, '.')
+                .into_iter()
+                .map(|part| {
+                    let part = part.trim();
+                    unquote(part).unwrap_or_else(|| part.to_string())
+                })
+                .collect();
+            section = match parts.as_slice() {
+                [table] if table == "contract-dependencies" => Section::Inline,
+                [table, name] if table == "contract-dependencies" => {
+                    entries.push((name.clone(), Vec::new()));
+                    Section::Table(entries.len() - 1)
+                }
+                _ => Section::Other,
             };
             continue;
         }
@@ -906,6 +917,65 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Table headers may space their dots; `\\u` escapes are decoded; a
+    /// salt has exactly one optional `0x`.
+    #[test]
+    fn contract_dependencies_read_spaced_headers_and_unicode_escapes() {
+        let entries = parse_contract_dependencies(
+            "[ contract-dependencies . spaced ]\npath = \"..\\u002Fspaced\"\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            entries,
+            vec![(
+                "spaced".to_string(),
+                vec![("path".to_string(), "../spaced".to_string())]
+            )]
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        package(root.path(), "leaf", "");
+        let script = package(
+            root.path(),
+            "script",
+            &format!(
+                "[contract-dependencies]\nleaf = {{ path = \"../leaf\", salt = \"0x0x{}\" }}\n",
+                "0".repeat(64)
+            ),
+        );
+        let err = contract_dependencies(&script).unwrap_err();
+        assert!(err.to_string().contains("bad salt"), "{err}");
+    }
+
+    /// Two dependencies that share a dependency are not a cycle: the
+    /// shared one is built once, before both.
+    #[test]
+    fn contract_dependency_diamonds_are_not_cycles() {
+        let root = tempfile::tempdir().unwrap();
+        let d = package(root.path(), "d", "");
+        let b = package(
+            root.path(),
+            "b",
+            "[contract-dependencies]\nd = { path = \"../d\" }\n",
+        );
+        let c = package(
+            root.path(),
+            "c",
+            "[contract-dependencies]\nd = { path = \"../d\" }\n",
+        );
+        let a = package(
+            root.path(),
+            "a",
+            "[contract-dependencies]\nb = { path = \"../b\" }\nc = { path = \"../c\" }\n",
+        );
+        let dirs: Vec<PathBuf> = contract_dependencies(&a)
+            .expect("a diamond is fine")
+            .into_iter()
+            .map(|dep| dep.dir)
+            .collect();
+        assert_eq!(dirs, vec![d, b, c]);
     }
 
     /// Two contracts that depend on each other are an error, not an

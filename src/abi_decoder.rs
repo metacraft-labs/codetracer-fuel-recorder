@@ -289,8 +289,8 @@ pub enum AbiType {
     Unsupported(String),
 }
 
-/// The most elements of a zero-sized type (`()`, an empty struct) the
-/// vectors in one decoded value hold together.
+/// The most zero-sized values (`()`, an empty struct, an array of them)
+/// one decoded value may hold, however they are nested.
 const MAX_ZERO_SIZED_ELEMENTS: usize = 1 << 16;
 
 impl AbiType {
@@ -457,6 +457,11 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, ty: &AbiType) -> Option<AbiValue> {
+        // Every zero-sized value decoded, however deeply nested, is charged
+        // to the value's budget: it takes no input bytes to bound it.
+        if ty.is_zero_sized() {
+            self.zero_sized_left = self.zero_sized_left.checked_sub(1)?;
+        }
         Some(match ty {
             AbiType::Unit => AbiValue::Unit,
             AbiType::Bool => match self.take(1)?[0] {
@@ -524,12 +529,16 @@ impl<'a> Reader<'a> {
             AbiType::Vec { elem, .. } => {
                 let n = usize::try_from(self.u64()?).ok()?;
                 // Each element takes at least one byte, except a zero-sized
-                // one: those share one budget per value, which no real value
-                // exhausts, so a corrupt length (or nested vectors of them)
-                // cannot run the decoder out of memory.
-                if elem.is_zero_sized() {
-                    self.zero_sized_left = self.zero_sized_left.checked_sub(n)?;
-                } else if n > self.bytes.len() - self.pos {
+                // one: those are charged to the value's budget as they are
+                // decoded, which no real value exhausts, so a corrupt length
+                // (or nested zero-sized values) cannot run the decoder out
+                // of memory. Reject a length past it before decoding any.
+                let bound = if elem.is_zero_sized() {
+                    self.zero_sized_left
+                } else {
+                    self.bytes.len() - self.pos
+                };
+                if n > bound {
                     return None;
                 }
                 AbiValue::Vec(
@@ -900,6 +909,16 @@ mod tests {
             "120000 zero-sized elements in one value"
         );
         assert!(decode_value(&outer, &encode(3, 4)).is_some());
+
+        // Each element may itself be many zero-sized values.
+        let arrays = AbiType::Vec {
+            name: "struct std::vec::Vec<[(); 50000]>".into(),
+            elem: Box::new(AbiType::Array(Box::new(AbiType::Unit), 50_000)),
+        };
+        assert!(
+            decode_value(&arrays, &word(3)).is_none(),
+            "150000 zero-sized values in one value"
+        );
     }
 
     fn outcome() -> AbiType {

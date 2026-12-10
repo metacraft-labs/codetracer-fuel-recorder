@@ -807,17 +807,27 @@ struct ContractCallSite {
     args: std::result::Result<Vec<(String, AbiValue)>, String>,
 }
 
-/// The direct `configurable` constants of `abi`, decoded from `bytecode`
-/// (where the SDKs write configured values), or why one cannot be.
-/// Indirect ones (heap types) are not read.
+/// The `configurable` constants of `abi`, decoded from `bytecode` (where
+/// the SDKs write configured values), or why one cannot be: an indirect
+/// one (a heap type) is not read.
 fn configurable_values(
     abi: &AbiSchema,
     bytecode: &[u8],
 ) -> Vec<(String, std::result::Result<AbiValue, String>)> {
     abi.configurables
         .iter()
-        .filter(|c| !c.indirect)
         .map(|c| {
+            if c.indirect {
+                return (
+                    c.name.clone(),
+                    Err(format!(
+                        "configurable `{}` of type {} is stored indirectly, on the heap, \
+                         and is not read",
+                        c.name,
+                        c.ty.name()
+                    )),
+                );
+            }
             let value = bytecode
                 .get(c.offset..)
                 .and_then(|slot| decode_value_prefix(&c.ty, slot))
@@ -1575,19 +1585,21 @@ mod tests {
             r#"{{"programType": "script", "concreteTypes": [{{"type": "u64", "concreteTypeId": "{u64_id}"}}],
                "metadataTypes": [], "functions": [], "loggedTypes": [],
                "configurables": [{{"name": "GOOD", "concreteTypeId": "{u64_id}", "offset": 0}},
+                                 {{"name": "HEAP", "concreteTypeId": "{u64_id}", "offset": 0, "indirect": true}},
                                  {{"name": "ODD", "concreteTypeId": "dead", "offset": 0}},
                                  {{"name": "PAST", "concreteTypeId": "{u64_id}", "offset": 64}}]}}"#
         );
         let abi = AbiSchema::from_json(&json).expect("abi");
         let values = configurable_values(&abi, &7u64.to_be_bytes());
         let names: Vec<&str> = values.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["GOOD", "ODD", "PAST"]);
+        assert_eq!(names, vec!["GOOD", "HEAP", "ODD", "PAST"]);
         assert_eq!(
             values[0].1.as_ref().map(AbiValue::render),
             Ok("7".to_string())
         );
-        assert!(values[1].1.is_err(), "{:?}", values[1]);
-        assert!(values[2].1.is_err(), "{:?}", values[2]);
+        for (name, value) in &values[1..] {
+            assert!(value.is_err(), "{name}: {value:?}");
+        }
     }
 
     /// An argument pointer past the end of memory is reported, not
