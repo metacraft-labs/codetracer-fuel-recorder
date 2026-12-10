@@ -16,8 +16,13 @@
 //!   the call's encoded method name, with its arguments decoded against the
 //!   callee's ABI; the contract's own debug symbols map its steps, and its
 //!   `ret`/`retd` ends the frame with the `ReturnData` value decoded.
-//! * **Locals** are not recorded: forc's debug symbols carry no variable
-//!   names or locations, and machine registers are not source variables.
+//! * **Variables**: forc's debug symbols carry no variable names or
+//!   locations, so variables come from the source and the program's own
+//!   effects: scalar parameters (from the argument registers, by the
+//!   declaration's types), scalar `let`s (from the store that initialises
+//!   them, re-read when a reference changes them), `configurable`s (from
+//!   the bytecode), and values passed to `log(<name>)` (from the receipt,
+//!   decoded against the ABI's `loggedTypes`).
 //!
 //! Receipts (logs, panics, reverts, ...) are routed to the event stream
 //! exactly as in the instruction-level recorder.
@@ -153,8 +158,6 @@ struct Frame {
     /// Whether this frame belongs to Sway stdlib internals (`.forc/registry/std-`),
     /// which we hide from user-facing call stack / stepping while still capturing receipts.
     hidden: bool,
-    /// Function parameters staged for emission on the first step inside the frame.
-    pending_params: Vec<(String, ValueRecord)>,
     /// Locals stored to memory so far, re-read on each later step of the
     /// frame so a write through a reference shows up on the local itself.
     locals: Vec<Local>,
@@ -176,7 +179,6 @@ impl Frame {
             last: None,
             return_kind,
             hidden,
-            pending_params: Vec::new(),
             locals: Vec::new(),
             log_line: None,
             contract_return: None,
@@ -832,15 +834,14 @@ impl FuelRecorder {
                         &decl_path,
                         Line(decl_line as i64),
                     );
-                    let mut pending_params = Vec::new();
+                    // `arg` also makes each argument a variable of the
+                    // callee's first step.
                     for (name, value) in &call.args {
                         let val = types.abi(&mut writer, value);
-                        writer.arg(name, val.clone());
-                        pending_params.push((name.clone(), val));
+                        writer.arg(name, val);
                     }
                     TraceWriter::register_call(&mut writer, fn_id, vec![]);
                     let mut frame = Frame::new(call.return_addr, ReturnKind::Other, false);
-                    frame.pending_params = pending_params;
                     frame.contract_call = true;
                     frame.contract_return = by_id
                         .get(&call.contract)
@@ -869,7 +870,6 @@ impl FuelRecorder {
                             decl_path,
                             Line(decl_line as i64),
                         );
-                        let mut pending_params = Vec::new();
                         for (k, (param_name, kind)) in
                             info.params.iter().take(MAX_REG_ARGS).enumerate()
                         {
@@ -899,13 +899,11 @@ impl FuelRecorder {
                                     }
                                 }
                             };
-                            writer.arg(param_name, val.clone());
-                            pending_params.push((param_name.clone(), val));
+                            // Also a variable of the callee's first step.
+                            writer.arg(param_name, val);
                         }
                         TraceWriter::register_call(&mut writer, fn_id, vec![]);
-                        let mut frame = Frame::new(return_addr, info.return_kind, false);
-                        frame.pending_params = pending_params;
-                        frames.push(frame);
+                        frames.push(Frame::new(return_addr, info.return_kind, false));
                     }
                 }
 
@@ -964,15 +962,6 @@ impl FuelRecorder {
                                 &name,
                                 record,
                             );
-                        }
-                        if !frame.pending_params.is_empty() {
-                            for (pname, pval) in frame.pending_params.drain(..) {
-                                TraceWriter::register_variable_with_full_value(
-                                    &mut writer,
-                                    &pname,
-                                    pval,
-                                );
-                            }
                         }
                         // Locals written since their last report (through a
                         // reference, by a callee) show their new value.

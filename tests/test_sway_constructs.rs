@@ -448,6 +448,13 @@ fn test_library_via_ct_print_full() {
         .map(|a| (a["varname"].as_str().unwrap().to_string(), int(&a["value"])))
         .collect();
     assert_eq!(arg_values, vec![("a".into(), 20), ("b".into(), 22)]);
+    for param in ["a", "b"] {
+        assert_eq!(
+            frame_vars(&doc, add[0], param).len(),
+            1,
+            "parameter `{param}` is recorded once in its frame"
+        );
+    }
     assert_eq!(int(&only_value(&doc, "sum")), 42);
     assert_eq!(int(&return_of(&doc, &add[0]["call_key"])), 42);
 }
@@ -509,6 +516,24 @@ fn test_struct_decoding_via_ct_print_full() {
         io[1].1
     );
     assert_eq!(int(&var_values(&doc, "area")[0]), 200);
+}
+
+/// A struct value carries the field names of its Sway declaration.
+#[test]
+#[ignore = "the Rust trace-writer FFI cannot pass struct field names: \
+            ct_value_begin_struct takes only a field count and ensure_raw_type_id drops \
+            TypeSpecificInfo::Struct fields, so names reach only the typed log event text"]
+fn test_struct_fields_are_named() {
+    let fx = Fixture::new("struct_decoding_test", &[]);
+    let doc = record(&fx);
+    let origin = only_value(&doc, "origin");
+    let names: Vec<&str> = origin["fields"]
+        .as_array()
+        .unwrap_or_else(|| panic!("origin carries named fields; got {origin}"))
+        .iter()
+        .map(|pair| pair[0].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["x", "y"]);
 }
 
 #[test]
@@ -1422,6 +1447,14 @@ fn test_contract_abi_dispatch_via_ct_print_full() {
     assert_eq!((add.len(), sub.len()), (1, 1), "one call of each method");
     assert_eq!(int_args(add[0]), vec![("a".into(), 20), ("b".into(), 22)]);
     assert_eq!(int_args(sub[0]), vec![("a".into(), 50), ("b".into(), 8)]);
+    for (frame, param) in [(add[0], "a"), (add[0], "b"), (sub[0], "a"), (sub[0], "b")] {
+        assert_eq!(
+            frame_vars(&doc, frame, param).len(),
+            1,
+            "parameter `{param}` is recorded once in {}",
+            frame["function"]
+        );
+    }
     assert_eq!(int(&return_of(&doc, &add[0]["call_key"])), 42);
     assert_eq!(int(&return_of(&doc, &sub[0]["call_key"])), 42);
 
