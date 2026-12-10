@@ -106,7 +106,11 @@ out="$(run_verifier "${CHECKOUT}" "${TARGET_DIR}")" || status=$?
 if [[ "${status}" -ne 0 ]]; then
   fail "verifier exited ${status} with CARGO_TARGET_DIR=${TARGET_DIR}" "${out}"
 fi
-if [[ ! -x "${TARGET_DIR}/debug/codetracer-fuel-recorder" ]]; then
+# Found by name anywhere under the target directory, so a
+# CARGO_BUILD_TARGET triple directory or a Windows .exe does not fail
+# this check falsely.
+if [[ -z "$(find "${TARGET_DIR}" -type f \( -name codetracer-fuel-recorder \
+    -o -name codetracer-fuel-recorder.exe \) -path '*/debug/*')" ]]; then
   fail "the recorder was not built into CARGO_TARGET_DIR=${TARGET_DIR}" "${out}"
 fi
 if [[ -e "${CHECKOUT}/target" ]]; then
