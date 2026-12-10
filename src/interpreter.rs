@@ -249,6 +249,100 @@ impl FuelInterpreter {
     }
 }
 
+impl FuelInterpreter {
+    /// Verify the bytecode as a predicate (with empty predicate data),
+    /// calling `callback` before each instruction: the predicate guards a
+    /// coin input of an otherwise empty script transaction.
+    ///
+    /// fuel-vm's debugger cannot resume a predicate, so the predicate is
+    /// stepped one instruction at a time instead. What the predicate
+    /// returned is its entry function's return value.
+    pub fn run_predicate_with_memory<F>(&self, mut callback: F) -> Result<RunOutcome>
+    where
+        F: FnMut(&StepState, &dyn Fn(u64, usize) -> Option<Vec<u8>>),
+    {
+        use fuel_vm::context::Context;
+        use fuel_vm::interpreter::{InterpreterParams, MemoryInstance};
+        use fuel_vm::predicate::RuntimePredicate;
+        use fuel_vm::state::ExecuteState;
+        use fuel_vm::storage::predicate::{EmptyStorage, PredicateStorage};
+
+        let consensus_params = ConsensusParameters::standard();
+        let gas_limit = consensus_params.predicate_params().max_gas_per_predicate();
+        let mut tx = TransactionBuilder::script(vec![], vec![])
+            .script_gas_limit(1_000_000)
+            .add_input(Input::coin_predicate(
+                UtxoId::new(Bytes32::zeroed(), 0),
+                Input::predicate_owner(&self.bytecode),
+                1,
+                *consensus_params.base_asset_id(),
+                TxPointer::default(),
+                gas_limit,
+                self.bytecode.clone(),
+                vec![],
+            ))
+            .finalize();
+        tx.precompute(&consensus_params.chain_id())
+            .map_err(|e| eyre!("failed to prepare predicate tx: {e:?}"))?;
+        let tx_offset = consensus_params.tx_params().tx_offset();
+        let program = RuntimePredicate::from_tx(&tx, tx_offset, 0)
+            .ok_or_else(|| eyre!("predicate input not found"))?;
+
+        let mut vm: Interpreter<_, _, Script, NotSupportedEcal> = Interpreter::with_storage(
+            MemoryInstance::new(),
+            PredicateStorage::new(EmptyStorage),
+            InterpreterParams::new(0, &consensus_params),
+        );
+        vm.init_predicate(Context::PredicateVerification { program }, tx, gas_limit)
+            .map_err(|e| eyre!("predicate init failed: {e:?}"))?;
+
+        let mut step_count = 0;
+        let mut receipts = Vec::new();
+        loop {
+            let registers = vm.registers().to_vec();
+            let pc = registers[RegId::PC.to_u8() as usize]
+                .saturating_sub(registers[RegId::IS.to_u8() as usize]);
+            let step = StepState {
+                pc,
+                registers,
+                receipts: receipts.clone(),
+                instruction: get_next_instruction(&vm),
+                contract: ContractId::zeroed(),
+            };
+            let memory = |addr: u64, len: usize| -> Option<Vec<u8>> {
+                vm.memory().read(addr, len).ok().map(|b| b.to_vec())
+            };
+            callback(&step, &memory);
+            step_count += 1;
+            match vm.execute::<true>() {
+                Ok(ExecuteState::Proceed) | Ok(ExecuteState::DebugEvent(_)) => {}
+                Ok(ExecuteState::Return(_))
+                | Ok(ExecuteState::ReturnData(_))
+                | Ok(ExecuteState::Revert(_)) => break,
+                Err(e) => {
+                    // A panic ends verification; report it like a script's.
+                    if let Some(reason) = e.panic_reason() {
+                        receipts.push(Receipt::panic(
+                            ContractId::zeroed(),
+                            fuel_asm::PanicInstruction::error(
+                                reason,
+                                step.instruction.map(|i| i.into()).unwrap_or_default(),
+                            ),
+                            step.registers[RegId::PC.to_u8() as usize],
+                            step.registers[RegId::IS.to_u8() as usize],
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(RunOutcome {
+            step_count,
+            final_receipts: receipts,
+        })
+    }
+}
+
 /// Outcome of a full run via [`FuelInterpreter::run`].
 pub struct RunOutcome {
     /// Number of single-step callbacks that fired.

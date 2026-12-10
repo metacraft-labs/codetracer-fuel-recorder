@@ -1286,6 +1286,47 @@ fn test_panic_receipt_emits_io_error() {
     assert_eq!(args, vec![10, 0]);
 }
 
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn test_predicate_via_ct_print_full() {
+    let fx = Fixture::new("predicate_test", &[]);
+    let doc = record(&fx);
+
+    // The predicate is verified, not run as a script: `predicate_address()`
+    // exists only in a predicate context (a script panics on it), and the
+    // predicate finds that it guards the transaction's coin.
+    let io = io_events_with_metadata(&doc);
+    assert!(
+        io.is_empty(),
+        "a predicate that holds reports nothing; got {io:?}"
+    );
+    let main = frames_of(&doc, "main");
+    let guards = frames_of(&doc, "guards");
+    assert_eq!((main.len(), guards.len()), (1, 1));
+    assert_eq!(
+        frame_step_lines(&doc, main[0]),
+        vec![
+            fx.main_line("fn main() -> bool"),
+            fx.main_line("let owner: Address = input_coin_owner(0).unwrap();"),
+        ],
+        "main's steps"
+    );
+    assert_eq!(
+        frame_step_lines(&doc, guards[0]),
+        vec![
+            fx.main_line("fn guards(owner: Address) -> bool"),
+            fx.main_line("let me: Address = predicate_address().unwrap();"),
+            fx.main_line("owner == me"),
+        ],
+        "the predicate body's steps"
+    );
+    for frame in [guards[0], main[0]] {
+        let ret = return_of(&doc, &frame["call_key"]);
+        assert_eq!(ret["kind"], "Bool", "{}: got {ret}", frame["function"]);
+        assert_eq!(ret["b"], true, "{} returns true", frame["function"]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Contracts: a driving script calls contracts it names in
 // `[contract-dependencies]`; the recorder builds and deploys them first.

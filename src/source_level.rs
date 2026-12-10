@@ -747,275 +747,296 @@ impl FuelRecorder {
         let mut contract_returned = false;
         let mut prev_receipt_count = 0usize;
 
-        let outcome = interp.run_with_memory(|step, memory| {
-            let abs_pc = step.registers[RegId::PC.to_u8() as usize];
-            let index = (step.pc / 4) as usize;
+        // A predicate is verified rather than run as a script; its steps
+        // come the same way.
+        let predicate = self
+            .abi
+            .as_ref()
+            .is_some_and(|abi| abi.program_type == "predicate");
+        let mut on_step =
+            |step: &crate::interpreter::StepState,
+             memory: &dyn Fn(u64, usize) -> Option<Vec<u8>>| {
+                let abs_pc = step.registers[RegId::PC.to_u8() as usize];
+                let index = (step.pc / 4) as usize;
 
-            for receipt in &step.receipts[prev_receipt_count..] {
-                self.emit_receipt(
-                    &mut writer,
-                    &types,
-                    &mut names,
-                    &mut frames,
-                    &by_id,
-                    receipt,
-                );
-            }
-            prev_receipt_count = step.receipts.len();
-
-            // Returns: execution arrived back at an open frame's return
-            // address, or a contract returned to its caller (closing every
-            // frame it still had open).
-            let mut unwinding =
-                std::mem::take(&mut contract_returned) && frames.iter().any(|f| f.contract_call);
-            while frames.len() > 1
-                && (unwinding || frames.last().is_some_and(|f| f.return_addr == abs_pc))
-            {
-                let popped = frames.pop().unwrap();
-                if popped.contract_call {
-                    unwinding = false;
+                for receipt in &step.receipts[prev_receipt_count..] {
+                    self.emit_receipt(
+                        &mut writer,
+                        &types,
+                        &mut names,
+                        &mut frames,
+                        &by_id,
+                        receipt,
+                    );
                 }
-                if !popped.hidden {
-                    let ret_raw = step.registers[REG_RETV];
-                    let ret_val = match (&popped.contract_return, popped.return_kind) {
-                        (Some((id, output)), _) => {
-                            contract_return_value(&step.receipts, id, output)
-                                .map(|v| types.abi(&mut writer, &v))
-                                .unwrap_or(NONE_VALUE)
+                prev_receipt_count = step.receipts.len();
+
+                // Returns: execution arrived back at an open frame's return
+                // address, or a contract returned to its caller (closing every
+                // frame it still had open).
+                let mut unwinding = std::mem::take(&mut contract_returned)
+                    && frames.iter().any(|f| f.contract_call);
+                while frames.len() > 1
+                    && (unwinding || frames.last().is_some_and(|f| f.return_addr == abs_pc))
+                {
+                    let popped = frames.pop().unwrap();
+                    if popped.contract_call {
+                        unwinding = false;
+                    }
+                    if !popped.hidden {
+                        let ret_raw = step.registers[REG_RETV];
+                        let ret_val = match (&popped.contract_return, popped.return_kind) {
+                            (Some((id, output)), _) => {
+                                contract_return_value(&step.receipts, id, output)
+                                    .map(|v| types.abi(&mut writer, &v))
+                                    .unwrap_or(NONE_VALUE)
+                            }
+                            (None, ReturnKind::Unit | ReturnKind::Other) => NONE_VALUE,
+                            (None, ReturnKind::Scalar(s)) => types.scalar(&mut writer, s, ret_raw),
+                        };
+                        TraceWriter::register_return(&mut writer, ret_val);
+                        if let Some(caller) = frames.last_mut() {
+                            // The caller resumes: its next mapped instruction is a
+                            // new step even on the line it left from.
+                            caller.last = None;
                         }
-                        (None, ReturnKind::Unit | ReturnKind::Other) => NONE_VALUE,
-                        (None, ReturnKind::Scalar(s)) => types.scalar(&mut writer, s, ret_raw),
-                    };
-                    TraceWriter::register_return(&mut writer, ret_val);
-                    if let Some(caller) = frames.last_mut() {
-                        // The caller resumes: its next mapped instruction is a
-                        // new step even on the line it left from.
-                        caller.last = None;
                     }
                 }
-            }
 
-            // The script's own code, or a deployed contract's.
-            let context_debug = if step.contract == ContractId::zeroed() {
-                Some(debug)
-            } else {
-                by_id.get(&step.contract).map(|c| &c.debug)
-            };
-            let loc = context_debug.and_then(|d| d.lookup(index));
-
-            // A contract call: this is the first instruction of the callee.
-            if let Some(call) = pending_contract_call.take() {
-                let decl = by_id
-                    .get(&call.contract)
-                    .and_then(|c| c.debug.first())
-                    .and_then(|first| {
-                        let needle = format!("fn {}(", call.method);
-                        let line = names
-                            .lines_for(&first.path)?
-                            .iter()
-                            .position(|l| l.contains(&needle))?;
-                        Some((first.path.clone(), line as u32 + 1))
-                    });
-                let (decl_path, decl_line) =
-                    decl.unwrap_or_else(|| (entry.path.clone(), entry.line));
-                let fn_id = TraceWriter::ensure_function_id(
-                    &mut writer,
-                    &call.method,
-                    &decl_path,
-                    Line(decl_line as i64),
-                );
-                let mut pending_params = Vec::new();
-                for (name, value) in &call.args {
-                    let val = types.abi(&mut writer, value);
-                    writer.arg(name, val.clone());
-                    pending_params.push((name.clone(), val));
-                }
-                TraceWriter::register_call(&mut writer, fn_id, vec![]);
-                let mut frame = Frame::new(call.return_addr, ReturnKind::Other, false);
-                frame.pending_params = pending_params;
-                frame.contract_call = true;
-                frame.contract_return = by_id
-                    .get(&call.contract)
-                    .and_then(|c| c.abi.as_ref()?.signatures.get(&call.method))
-                    .map(|sig| (call.contract, sig.output.clone()));
-                frames.push(frame);
-            }
-
-            // Calls: the previous instruction was a call, so this is the
-            // callee's entry.
-            if let Some(return_addr) = pending_call.take() {
-                let parent_hidden = frames.last().is_some_and(|f| f.hidden);
-                let callee_hidden = parent_hidden || loc.is_some_and(|l| is_stdlib_path(&l.path));
-                if callee_hidden {
-                    frames.push(Frame::new(return_addr, ReturnKind::Unit, true));
+                // The script's own code, or a deployed contract's.
+                let context_debug = if step.contract == ContractId::zeroed() {
+                    Some(debug)
                 } else {
-                    let info = names.info_for(loc, index);
-                    let (decl_path, decl_line) = match loc {
-                        Some(l) => (l.path.as_path(), l.line),
-                        None => (entry.path.as_path(), entry.line),
-                    };
+                    by_id.get(&step.contract).map(|c| &c.debug)
+                };
+                let loc = context_debug.and_then(|d| d.lookup(index));
+
+                // A contract call: this is the first instruction of the callee.
+                if let Some(call) = pending_contract_call.take() {
+                    let decl = by_id
+                        .get(&call.contract)
+                        .and_then(|c| c.debug.first())
+                        .and_then(|first| {
+                            let needle = format!("fn {}(", call.method);
+                            let line = names
+                                .lines_for(&first.path)?
+                                .iter()
+                                .position(|l| l.contains(&needle))?;
+                            Some((first.path.clone(), line as u32 + 1))
+                        });
+                    let (decl_path, decl_line) =
+                        decl.unwrap_or_else(|| (entry.path.clone(), entry.line));
                     let fn_id = TraceWriter::ensure_function_id(
                         &mut writer,
-                        &info.name,
-                        decl_path,
+                        &call.method,
+                        &decl_path,
                         Line(decl_line as i64),
                     );
                     let mut pending_params = Vec::new();
-                    for (k, (param_name, kind)) in info.params.iter().take(MAX_REG_ARGS).enumerate()
-                    {
-                        let raw = step.registers[REG_ARG0 - k];
-                        let val = match kind {
-                            None => continue,
-                            Some(ParamKind::Value(s)) => types.scalar(&mut writer, *s, raw),
-                            Some(ParamKind::Ref {
-                                mutable,
-                                target,
-                                type_name,
-                            }) => {
-                                let Some(bytes) = memory(raw, target.width()) else {
-                                    continue;
-                                };
-                                let dereferenced =
-                                    types.scalar_from_bytes(&mut writer, *target, &bytes);
-                                ValueRecord::Reference {
-                                    dereferenced: Box::new(dereferenced),
-                                    address: raw,
-                                    mutable: *mutable,
-                                    type_id: TraceWriter::ensure_type_id(
-                                        &mut writer,
-                                        TypeKind::Pointer,
-                                        type_name,
-                                    ),
-                                }
-                            }
-                        };
-                        writer.arg(param_name, val.clone());
-                        pending_params.push((param_name.clone(), val));
+                    for (name, value) in &call.args {
+                        let val = types.abi(&mut writer, value);
+                        writer.arg(name, val.clone());
+                        pending_params.push((name.clone(), val));
                     }
                     TraceWriter::register_call(&mut writer, fn_id, vec![]);
-                    let mut frame = Frame::new(return_addr, info.return_kind, false);
+                    let mut frame = Frame::new(call.return_addr, ReturnKind::Other, false);
                     frame.pending_params = pending_params;
+                    frame.contract_call = true;
+                    frame.contract_return = by_id
+                        .get(&call.contract)
+                        .and_then(|c| c.abi.as_ref()?.signatures.get(&call.method))
+                        .map(|sig| (call.contract, sig.output.clone()));
                     frames.push(frame);
                 }
-            }
 
-            let top_return = frames.last().map(|f| f.return_addr).unwrap_or(u64::MAX);
-            let leaves_frame = match &step.instruction {
-                // `ret` / `retd` end the script.
-                Some(Instruction::RET(_)) | Some(Instruction::RETD(_)) => {
-                    contract_returned = step.contract != ContractId::zeroed();
-                    true
-                }
-                Some(Instruction::CALL(call)) => {
-                    let (params, ..) = call.unpack();
-                    let base = step.registers[params.to_u8() as usize];
-                    if let Some((contract, method, args)) = read_contract_call(memory, base, &by_id)
-                    {
-                        pending_contract_call = Some(PendingContractCall {
-                            return_addr: abs_pc + 4,
-                            contract,
-                            method,
-                            args,
-                        });
-                    }
-                    false
-                }
-                // `jal $zero $$reta 0` is a function return.
-                Some(Instruction::JAL(jal)) => {
-                    let (ret_addr, target, offset) = jal.unpack();
-                    if ret_addr == RegId::ZERO {
-                        let dest = step.registers[target.to_u8() as usize]
-                            .wrapping_add(u64::from(offset) * 4);
-                        dest == top_return
+                // Calls: the previous instruction was a call, so this is the
+                // callee's entry.
+                if let Some(return_addr) = pending_call.take() {
+                    let parent_hidden = frames.last().is_some_and(|f| f.hidden);
+                    let callee_hidden =
+                        parent_hidden || loc.is_some_and(|l| is_stdlib_path(&l.path));
+                    if callee_hidden {
+                        frames.push(Frame::new(return_addr, ReturnKind::Unit, true));
                     } else {
-                        pending_call = Some(abs_pc + 4);
+                        let info = names.info_for(loc, index);
+                        let (decl_path, decl_line) = match loc {
+                            Some(l) => (l.path.as_path(), l.line),
+                            None => (entry.path.as_path(), entry.line),
+                        };
+                        let fn_id = TraceWriter::ensure_function_id(
+                            &mut writer,
+                            &info.name,
+                            decl_path,
+                            Line(decl_line as i64),
+                        );
+                        let mut pending_params = Vec::new();
+                        for (k, (param_name, kind)) in
+                            info.params.iter().take(MAX_REG_ARGS).enumerate()
+                        {
+                            let raw = step.registers[REG_ARG0 - k];
+                            let val = match kind {
+                                None => continue,
+                                Some(ParamKind::Value(s)) => types.scalar(&mut writer, *s, raw),
+                                Some(ParamKind::Ref {
+                                    mutable,
+                                    target,
+                                    type_name,
+                                }) => {
+                                    let Some(bytes) = memory(raw, target.width()) else {
+                                        continue;
+                                    };
+                                    let dereferenced =
+                                        types.scalar_from_bytes(&mut writer, *target, &bytes);
+                                    ValueRecord::Reference {
+                                        dereferenced: Box::new(dereferenced),
+                                        address: raw,
+                                        mutable: *mutable,
+                                        type_id: TraceWriter::ensure_type_id(
+                                            &mut writer,
+                                            TypeKind::Pointer,
+                                            type_name,
+                                        ),
+                                    }
+                                }
+                            };
+                            writer.arg(param_name, val.clone());
+                            pending_params.push((param_name.clone(), val));
+                        }
+                        TraceWriter::register_call(&mut writer, fn_id, vec![]);
+                        let mut frame = Frame::new(return_addr, info.return_kind, false);
+                        frame.pending_params = pending_params;
+                        frames.push(frame);
+                    }
+                }
+
+                let top_return = frames.last().map(|f| f.return_addr).unwrap_or(u64::MAX);
+                let leaves_frame = match &step.instruction {
+                    // `ret` / `retd` end the script.
+                    Some(Instruction::RET(_)) | Some(Instruction::RETD(_)) => {
+                        contract_returned = step.contract != ContractId::zeroed();
+                        true
+                    }
+                    Some(Instruction::CALL(call)) => {
+                        let (params, ..) = call.unpack();
+                        let base = step.registers[params.to_u8() as usize];
+                        if let Some((contract, method, args)) =
+                            read_contract_call(memory, base, &by_id)
+                        {
+                            pending_contract_call = Some(PendingContractCall {
+                                return_addr: abs_pc + 4,
+                                contract,
+                                method,
+                                args,
+                            });
+                        }
                         false
                     }
-                }
-                _ => false,
-            };
-
-            let in_hidden = frames.last().is_some_and(|f| f.hidden);
-            if !leaves_frame
-                && !in_hidden
-                && let Some(loc) = loc
-                && !is_stdlib_path(&loc.path)
-                && let Some(frame) = frames.last_mut()
-            {
-                if frame.last.as_ref() != Some(&(loc.path.clone(), loc.line)) {
-                    TraceWriter::register_step(&mut writer, &loc.path, Line(loc.line as i64));
-                    frame.last = Some((loc.path.clone(), loc.line));
-                    frame.log_line = frame.last.clone();
-                    for (name, value) in configurables.drain(..) {
-                        let record = types.abi(&mut writer, &value);
-                        TraceWriter::register_variable_with_full_value(&mut writer, &name, record);
-                    }
-                    if !frame.pending_params.is_empty() {
-                        for (pname, pval) in frame.pending_params.drain(..) {
-                            TraceWriter::register_variable_with_full_value(
-                                &mut writer,
-                                &pname,
-                                pval,
-                            );
+                    // `jal $zero $$reta 0` is a function return.
+                    Some(Instruction::JAL(jal)) => {
+                        let (ret_addr, target, offset) = jal.unpack();
+                        if ret_addr == RegId::ZERO {
+                            let dest = step.registers[target.to_u8() as usize]
+                                .wrapping_add(u64::from(offset) * 4);
+                            dest == top_return
+                        } else {
+                            pending_call = Some(abs_pc + 4);
+                            false
                         }
                     }
-                    // Locals written since their last report (through a
-                    // reference, by a callee) show their new value.
-                    for local in &mut frame.locals {
-                        if let Some(now) = memory(local.addr, local.width)
-                            && now != local.last
-                        {
-                            let value = types.scalar_from_bytes(&mut writer, local.scalar, &now);
-                            TraceWriter::register_variable_with_full_value(
-                                &mut writer,
-                                &local.name,
-                                value,
-                            );
-                            local.last = now;
-                        }
-                    }
-                }
-
-                // Capture live Sway local variable stores (`SW` for u64 / `SB` for bool)
-                // whose debug span matches the start of a `let` or assignment statement.
-                let store: Option<(usize, u64, usize)> = match &step.instruction {
-                    Some(Instruction::SW(sw)) => {
-                        let (base, val_reg, imm) = sw.unpack();
-                        let addr =
-                            step.registers[base.to_u8() as usize].wrapping_add(u64::from(imm) * 8);
-                        Some((val_reg.to_u8() as usize, addr, 8))
-                    }
-                    Some(Instruction::SB(sb)) => {
-                        let (base, val_reg, imm) = sb.unpack();
-                        let addr =
-                            step.registers[base.to_u8() as usize].wrapping_add(u64::from(imm));
-                        Some((val_reg.to_u8() as usize, addr, 1))
-                    }
-                    _ => None,
+                    _ => false,
                 };
-                if let Some((val_idx, addr, width)) = store
-                    && let Some((var_name, scalar)) = names.assignment_scalar_at(loc)
+
+                let in_hidden = frames.last().is_some_and(|f| f.hidden);
+                if !leaves_frame
+                    && !in_hidden
+                    && let Some(loc) = loc
+                    && !is_stdlib_path(&loc.path)
+                    && let Some(frame) = frames.last_mut()
                 {
-                    let raw = step.registers[val_idx];
-                    let val = types.scalar(&mut writer, scalar, raw);
-                    TraceWriter::register_variable_with_full_value(&mut writer, &var_name, val);
-                    // The stored bytes, as memory will hold them once the
-                    // store executes.
-                    let stored = raw.to_be_bytes()[8 - width..].to_vec();
-                    let local = Local {
-                        name: var_name,
-                        addr,
-                        width,
-                        scalar,
-                        last: stored,
+                    if frame.last.as_ref() != Some(&(loc.path.clone(), loc.line)) {
+                        TraceWriter::register_step(&mut writer, &loc.path, Line(loc.line as i64));
+                        frame.last = Some((loc.path.clone(), loc.line));
+                        frame.log_line = frame.last.clone();
+                        for (name, value) in configurables.drain(..) {
+                            let record = types.abi(&mut writer, &value);
+                            TraceWriter::register_variable_with_full_value(
+                                &mut writer,
+                                &name,
+                                record,
+                            );
+                        }
+                        if !frame.pending_params.is_empty() {
+                            for (pname, pval) in frame.pending_params.drain(..) {
+                                TraceWriter::register_variable_with_full_value(
+                                    &mut writer,
+                                    &pname,
+                                    pval,
+                                );
+                            }
+                        }
+                        // Locals written since their last report (through a
+                        // reference, by a callee) show their new value.
+                        for local in &mut frame.locals {
+                            if let Some(now) = memory(local.addr, local.width)
+                                && now != local.last
+                            {
+                                let value =
+                                    types.scalar_from_bytes(&mut writer, local.scalar, &now);
+                                TraceWriter::register_variable_with_full_value(
+                                    &mut writer,
+                                    &local.name,
+                                    value,
+                                );
+                                local.last = now;
+                            }
+                        }
+                    }
+
+                    // Capture live Sway local variable stores (`SW` for u64 / `SB` for bool)
+                    // whose debug span matches the start of a `let` or assignment statement.
+                    let store: Option<(usize, u64, usize)> = match &step.instruction {
+                        Some(Instruction::SW(sw)) => {
+                            let (base, val_reg, imm) = sw.unpack();
+                            let addr = step.registers[base.to_u8() as usize]
+                                .wrapping_add(u64::from(imm) * 8);
+                            Some((val_reg.to_u8() as usize, addr, 8))
+                        }
+                        Some(Instruction::SB(sb)) => {
+                            let (base, val_reg, imm) = sb.unpack();
+                            let addr =
+                                step.registers[base.to_u8() as usize].wrapping_add(u64::from(imm));
+                            Some((val_reg.to_u8() as usize, addr, 1))
+                        }
+                        _ => None,
                     };
-                    match frame.locals.iter_mut().find(|l| l.name == local.name) {
-                        Some(existing) => *existing = local,
-                        None => frame.locals.push(local),
+                    if let Some((val_idx, addr, width)) = store
+                        && let Some((var_name, scalar)) = names.assignment_scalar_at(loc)
+                    {
+                        let raw = step.registers[val_idx];
+                        let val = types.scalar(&mut writer, scalar, raw);
+                        TraceWriter::register_variable_with_full_value(&mut writer, &var_name, val);
+                        // The stored bytes, as memory will hold them once the
+                        // store executes.
+                        let stored = raw.to_be_bytes()[8 - width..].to_vec();
+                        let local = Local {
+                            name: var_name,
+                            addr,
+                            width,
+                            scalar,
+                            last: stored,
+                        };
+                        match frame.locals.iter_mut().find(|l| l.name == local.name) {
+                            Some(existing) => *existing = local,
+                            None => frame.locals.push(local),
+                        }
                     }
                 }
-            }
-        })?;
+            };
+        let outcome = if predicate {
+            interp.run_predicate_with_memory(&mut on_step)?
+        } else {
+            interp.run_with_memory(&mut on_step)?
+        };
 
         for receipt in &outcome.final_receipts[prev_receipt_count..] {
             match receipt {
