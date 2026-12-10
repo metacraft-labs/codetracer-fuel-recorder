@@ -66,6 +66,7 @@ lint:
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-honours-cargo-target-dir.sh
   bash tests/verify-dev-shell-evaluates-on-darwin.sh
   bash tests/verify-package-no-vacuous-pass.sh
   just verify-packaging-sources
