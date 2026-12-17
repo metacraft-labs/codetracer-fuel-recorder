@@ -1093,6 +1093,148 @@ fn test_nested_calls_test_emits_call_chain() {
     );
 }
 
+/// Check the recorder frame-attribution rule (a callee's entry step is
+/// written after its call is registered, so it is in the callee's frame)
+/// against a
+/// `ct-print --json-events` array: for every call at depth >= 1, the step
+/// at the call's `entry_step` must be the callee's entry line
+/// (`expected_entry_line(function)`) and must be attributed to the callee's
+/// own frame (same function, same depth).
+///
+/// `entry_offset` shifts the step looked up for each call. The rule passes
+/// 0; the control passes 1, asking the SAME predicate about a step that is
+/// known not to be the entry step, so a predicate that cannot fail on this
+/// recording is caught by the control rather than by a reviewer.
+///
+/// Returns `(calls_checked, violations)`. A call whose function has no
+/// expected entry line is a violation, not a skip: every depth >= 1 frame
+/// in the fixture is one of ours.
+fn callee_entry_step_violations(
+    events: &[serde_json::Value],
+    expected_entry_line: &dyn Fn(&str) -> Option<i64>,
+    entry_offset: u64,
+) -> (usize, Vec<String>) {
+    use std::collections::HashMap;
+    // step_index -> (line, function, depth), from the step's own resolved
+    // enclosing call (ct-print's `callForStep`).
+    let steps: HashMap<u64, (i64, String, i64)> = events
+        .iter()
+        .filter(|e| e["type"] == "step")
+        .map(|e| {
+            (
+                e["step_index"].as_u64().expect("step_index"),
+                (
+                    e["line"].as_i64().expect("step line"),
+                    e["function"].as_str().unwrap_or("").to_string(),
+                    e["depth"].as_i64().unwrap_or(-1),
+                ),
+            )
+        })
+        .collect();
+    let mut checked = 0;
+    let mut violations = Vec::new();
+    for call in events.iter().filter(|e| e["type"] == "call") {
+        let depth = call["depth"].as_i64().expect("call depth");
+        if depth < 1 {
+            continue;
+        }
+        checked += 1;
+        let function = call["function"].as_str().expect("call function");
+        let entry = call["entry_step"].as_u64().expect("entry_step") + entry_offset;
+        let Some(want_line) = expected_entry_line(function) else {
+            violations.push(format!("call to {function}: no expected entry line"));
+            continue;
+        };
+        match steps.get(&entry) {
+            None => violations.push(format!("call to {function}: no step at {entry}")),
+            Some((line, step_fn, step_depth)) => {
+                if *line != want_line || step_fn != function || *step_depth != depth {
+                    violations.push(format!(
+                        "call to {function} (depth {depth}): step {entry} is line {line} \
+                         in {step_fn} at depth {step_depth}, want line {want_line} in \
+                         {function} at depth {depth}"
+                    ));
+                }
+            }
+        }
+    }
+    (checked, violations)
+}
+
+/// Regression pin for the frame-attribution invariant on the synthesised
+/// in-program calls. Before the fix the recorder registered a transition's
+/// step BEFORE `register_call`, so the writer flushed the callee's first
+/// line into the caller's frame and the call's entry step was the callee's
+/// SECOND line (L11 / L21 / L31 instead of L10 / L20 / L30).
+#[test]
+fn test_nested_calls_entry_step_is_callee_first_line() {
+    let ct_print = require_ct_print("test_nested_calls_entry_step_is_callee_first_line");
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = temp_dir.path().join("traces");
+    let source_path = temp_dir.path().join("nested_calls_test.sw");
+    let recorder = FuelRecorder::new("nested_calls_test", &out_dir);
+    recorder
+        .record(
+            nested_calls_bytecode(),
+            &nested_calls_source_map(&source_path),
+            &source_path,
+        )
+        .expect("recording should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(ct_files.len(), 1, "expected one .ct container");
+    let output = Command::new(&ct_print)
+        .arg("--json-events")
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --json-events");
+    assert!(
+        output.status.success(),
+        "ct-print --json-events should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // `--json-events` prints each value's raw CBOR bytes as a `data`
+    // string without escaping them, so its output is not valid UTF-8 and
+    // `serde_json::from_slice` refuses it. The predicate never reads `data`,
+    // so the lossy decode changes nothing it looks at.
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout))
+            .expect("ct-print --json-events emits a JSON array");
+    drop(temp_dir);
+
+    // The entry line of each synthesised region is the first line of its
+    // cluster in `nested_calls_source_map`, which is also the line the
+    // recorder registers as the function's definition line.
+    let entry_line = |f: &str| match f {
+        "outer" => Some(10),
+        "middle" => Some(20),
+        "inner" => Some(30),
+        _ => None,
+    };
+
+    let (checked, violations) = callee_entry_step_violations(&events, &entry_line, 0);
+    assert!(
+        checked >= 3,
+        "vacuity guard: expected >= 3 callee frames (outer, middle, inner), checked {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "callee entry steps must be the callee's first line in the callee's frame:\n{}",
+        violations.join("\n")
+    );
+
+    // Control: the same predicate, one step past each entry, must reject
+    // every call — otherwise it could not have caught the old ordering.
+    let (control_checked, control_violations) =
+        callee_entry_step_violations(&events, &entry_line, 1);
+    assert_eq!(control_checked, checked);
+    assert_eq!(
+        control_violations.len(),
+        control_checked,
+        "control: the predicate must reject a non-entry step for every call; \
+         got {control_violations:?}"
+    );
+}
+
 // --- collections_test (memory-backed structured data) ---------------------
 
 /// Build a bytecode program that exercises the only structured-value
