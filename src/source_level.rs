@@ -235,6 +235,48 @@ fn is_stdlib_path(path: &Path) -> bool {
     s.contains("/.forc/registry/std-") || s.contains("\\.forc\\registry\\std-")
 }
 
+/// Whether two source paths name the same file.
+fn same_source(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The location a source-level recording starts at: the file named as the
+/// program, the first step, and the `.ct` stem.
+///
+/// `program_source` is the project's entry file when the caller knows it
+/// (project mode). The start is then the mapping of that file with the
+/// lowest instruction index. When that file has no mapping, or the caller
+/// does not know it (bytecode mode), the start is the lowest-index mapping
+/// whose file is not the Sway standard library. When every mapping is a
+/// library file, the start is [`ForcDebugInfo::first`], as before.
+fn recording_start(debug: &ForcDebugInfo, program_source: Option<&Path>) -> Result<SourceLoc> {
+    if let Some(program) = program_source
+        && let Some(loc) = debug
+            .entries()
+            .map(|(_, loc)| loc)
+            .find(|loc| same_source(&loc.path, program))
+    {
+        return Ok(loc.clone());
+    }
+    if let Some(loc) = debug
+        .entries()
+        .map(|(_, loc)| loc)
+        .find(|loc| !is_stdlib_path(&loc.path))
+    {
+        return Ok(loc.clone());
+    }
+    debug
+        .first()
+        .cloned()
+        .ok_or_else(|| eyre!("debug symbols map no instruction to source"))
+}
+
 /// Identifier characters of a Sway name.
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
@@ -918,26 +960,33 @@ fn read_contract_call<'a>(
 
 impl FuelRecorder {
     /// Record `bytecode` at source level using forc's debug symbols.
-    pub fn record_with_debug_info(&self, bytecode: Vec<u8>, debug: &ForcDebugInfo) -> Result<()> {
-        self.record_with_contracts(bytecode, debug, &[])
+    ///
+    /// `program_source` is the project's entry file when it is known.
+    pub fn record_with_debug_info(
+        &self,
+        bytecode: Vec<u8>,
+        debug: &ForcDebugInfo,
+        program_source: Option<&Path>,
+    ) -> Result<()> {
+        self.record_with_contracts(bytecode, debug, &[], program_source)
     }
 
     /// Record a script that calls `contracts`, at source level: each
     /// contract is deployed first, and its steps are mapped with its own
     /// debug symbols. A call into a contract is a frame named after the
     /// ABI method it calls.
+    ///
+    /// `program_source` is the project's entry file when it is known.
     pub fn record_with_contracts(
         &self,
         bytecode: Vec<u8>,
         debug: &ForcDebugInfo,
         contracts: &[RecordedContract],
+        program_source: Option<&Path>,
     ) -> Result<()> {
         let by_id: HashMap<ContractId, &RecordedContract> =
             contracts.iter().map(|c| (c.code.id(), c)).collect();
-        let entry = debug
-            .first()
-            .cloned()
-            .ok_or_else(|| eyre!("debug symbols map no instruction to source"))?;
+        let entry = recording_start(debug, program_source)?;
 
         std::fs::create_dir_all(&self.trace_dir)
             .with_context(|| format!("cannot create output dir: {}", self.trace_dir.display()))?;
@@ -1454,6 +1503,65 @@ mod tests {
             "C:\\Users\\u\\.forc\\registry\\std-0.70.3\\src\\logging.sw"
         )));
         assert!(!is_stdlib_path(Path::new("/tmp/project/src/main.sw")));
+    }
+
+    fn json_map(paths: &[&str], entries: &[(&str, usize, u32)]) -> ForcDebugInfo {
+        let map: serde_json::Map<String, serde_json::Value> = entries
+            .iter()
+            .map(|(index, path, line)| {
+                (
+                    index.to_string(),
+                    serde_json::json!({"path": path, "range": {
+                        "start": {"line": line, "col": 1},
+                        "end": {"line": line, "col": 2}}}),
+                )
+            })
+            .collect();
+        let json = serde_json::json!({"dependency_paths": [], "paths": paths, "map": map});
+        ForcDebugInfo::from_json(json.to_string().as_bytes()).expect("json map")
+    }
+
+    /// The recording starts at the first user mapping, not at a standard
+    /// library file whose instructions sit at a lower index.
+    #[test]
+    fn recording_start_skips_stdlib_mappings() {
+        let std = "/home/u/.forc/registry/std-0.70.3/src/codec.sw";
+        let main = "/tmp/project/src/main.sw";
+        let debug = json_map(&[std, main], &[("15", 0, 3205), ("19", 1, 5)]);
+        let start = recording_start(&debug, None).expect("start");
+        assert_eq!(start.path, PathBuf::from(main));
+        assert_eq!(start.line, 5);
+    }
+
+    /// When the project's entry file is known, the recording starts there
+    /// even if a module or dependency is mapped at a lower user index.
+    #[test]
+    fn recording_start_prefers_the_known_entry_file() {
+        let std = "/home/u/.forc/registry/std-0.70.3/src/codec.sw";
+        let helper = "/tmp/project/src/helper.sw";
+        let main = "/tmp/project/src/main.sw";
+        let debug = json_map(
+            &[std, helper, main],
+            &[("15", 0, 3205), ("19", 1, 4), ("23", 2, 5)],
+        );
+        let start = recording_start(&debug, Some(Path::new(main))).expect("start");
+        assert_eq!(start.path, PathBuf::from(main));
+        assert_eq!(start.line, 5);
+    }
+
+    /// A map that names only standard-library files still starts at
+    /// `first()`, so recording does not fail.
+    #[test]
+    fn recording_start_keeps_stdlib_only_maps() {
+        let std = "/home/u/.forc/registry/std-0.70.3/src/codec.sw";
+        let debug = json_map(&[std], &[("15", 0, 3205), ("18", 0, 3206)]);
+        let start = recording_start(&debug, None).expect("start");
+        assert_eq!(start.path, PathBuf::from(std));
+        assert_eq!(start.line, 3205);
+        let start = recording_start(&debug, Some(Path::new("/tmp/project/src/main.sw")))
+            .expect("stdlib-only map still starts");
+        assert_eq!(start.path, PathBuf::from(std));
+        assert_eq!(start.line, 3205);
     }
 
     /// A store on a `let` whose annotation names an aggregate (`[u64; 4]`,
