@@ -719,3 +719,85 @@ fn project_mode_accepts_sw_file_path_and_records_canonical_program() {
         "stdlib glue paths should be hidden from user trace: {paths:?}"
     );
 }
+
+/// The recording of a program whose lowest mapped instruction lies in the
+/// Sway standard library is still named after the user's entry source: the
+/// `.ct` file, `metadata.program`, the first step and the path list.
+fn assert_recording_starts_in_user_program(out_dir: &Path, program: &Path) {
+    let ct = ct_file_in(out_dir);
+    assert_eq!(
+        ct.file_name().and_then(|n| n.to_str()),
+        Some("main.ct"),
+        "recording file must be named after the user's program, got {}",
+        ct.display()
+    );
+    let doc = ct_print(&ct);
+    let expected_program = program.canonicalize().expect("canonical program source");
+    assert_eq!(
+        doc["metadata"]["program"].as_str(),
+        Some(expected_program.to_string_lossy().as_ref()),
+        "metadata.program must be the user's program"
+    );
+    let first = steps(&doc)
+        .next()
+        .unwrap_or_else(|| panic!("recording has no steps: {doc}"));
+    let first_path = Path::new(first["path"].as_str().expect("first step path"));
+    assert!(
+        same_file(first_path, program),
+        "first step must be in the user's program {}, got {} ({first})",
+        program.display(),
+        first_path.display()
+    );
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        paths.iter().any(|p| same_file(Path::new(p), program)),
+        "paths must include the user's program {}; got {paths:?}",
+        program.display()
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.contains("/.forc/registry/std-") || p.contains("\\.forc\\registry\\std-")),
+        "no library path may remain in the path list: {paths:?}"
+    );
+}
+
+/// `record test-programs/script_arith` must start in `src/main.sw`, not in
+/// the standard library file that happens to own the lowest instruction
+/// index.
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn project_mode_script_arith_starts_in_user_program() {
+    let p = Project::copy_of("script_arith");
+    let out_dir = tempfile::tempdir().expect("out_dir");
+    let output = run_recorder(&[
+        "record".as_ref(),
+        p.dir.as_os_str(),
+        "--out-dir".as_ref(),
+        out_dir.path().as_os_str(),
+    ]);
+    assert_success(&output, "record script_arith");
+    assert_recording_starts_in_user_program(out_dir.path(), &p.main_sw());
+}
+
+/// The same check in bytecode mode: `record --bytecode <script_arith.bin>`.
+#[test]
+#[cfg_attr(windows, ignore = "forc is not available on Windows")]
+fn bytecode_mode_script_arith_starts_in_user_program() {
+    let p = Project::built("script_arith");
+    let out_dir = tempfile::tempdir().expect("out_dir");
+    let output = run_recorder(&[
+        "record".as_ref(),
+        "--bytecode".as_ref(),
+        p.bin().as_os_str(),
+        "--out-dir".as_ref(),
+        out_dir.path().as_os_str(),
+    ]);
+    assert_success(&output, "record --bytecode script_arith");
+    assert_recording_starts_in_user_program(out_dir.path(), &p.main_sw());
+}

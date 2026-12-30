@@ -258,7 +258,7 @@ fn record(args: RecordArgs) -> Result<()> {
             Some(path) => Some(path.clone()),
             None => ForcDebugInfo::discover(bytecode_path),
         };
-        return record_bytecode(bytecode_path, debug_symbols.as_deref(), &out_dir, abi);
+        return record_bytecode(bytecode_path, debug_symbols.as_deref(), &out_dir, abi, None);
     }
 
     // Project dir mode: build the Sway project with forc, then record it.
@@ -340,8 +340,15 @@ fn record(args: RecordArgs) -> Result<()> {
         contracts.push(build_contract(&dep.dir, build.path(), dep.salt)?);
         contract_builds.push(build);
     }
+    let program_source = project_entry_source(&project_dir)?;
     if contracts.is_empty() {
-        return record_bytecode(&bytecode_path, Some(&debug_symbols), &out_dir, abi);
+        return record_bytecode(
+            &bytecode_path,
+            Some(&debug_symbols),
+            &out_dir,
+            abi,
+            Some(&program_source),
+        );
     }
 
     let bytecode = std::fs::read(&bytecode_path)
@@ -355,7 +362,7 @@ fn record(args: RecordArgs) -> Result<()> {
         None => FuelRecorder::new(program_name, &out_dir),
     };
     let debug = ForcDebugInfo::load(&debug_symbols)?;
-    recorder.record_with_contracts(bytecode, &debug, &contracts)?;
+    recorder.record_with_contracts(bytecode, &debug, &contracts, Some(&program_source))?;
     eprintln!("Trace output written to {}", out_dir.display());
     Ok(())
 }
@@ -443,6 +450,51 @@ fn contract_dependencies(project_dir: &Path) -> Result<Vec<ContractDependency>> 
         .with_context(|| format!("project not found: {}", project_dir.display()))?;
     visit(&root, &mut Vec::new(), &mut seen)?;
     Ok(seen)
+}
+
+/// The project's entry source file: `src/<entry>` from `Forc.toml`, or
+/// `src/main.sw` when `entry` is omitted, which is forc's default.
+fn project_entry_source(project_dir: &Path) -> Result<PathBuf> {
+    let toml_path = project_dir.join("Forc.toml");
+    let toml = std::fs::read_to_string(&toml_path)
+        .with_context(|| format!("cannot read {}", toml_path.display()))?;
+    let entry = forc_project_entry(&toml).unwrap_or_else(|| "main.sw".to_string());
+    let path = project_dir.join("src").join(entry);
+    Ok(path.canonicalize().unwrap_or(path))
+}
+
+/// The `entry` field of the `[project]` table, if the manifest names one.
+fn forc_project_entry(toml: &str) -> Option<String> {
+    let mut in_project = false;
+    for raw in toml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_project = header.trim() == "project";
+            continue;
+        }
+        if !in_project {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "entry" {
+            continue;
+        }
+        let value = value.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
 }
 
 /// The `[contract-dependencies]` entries of a `Forc.toml`, in order, each
@@ -766,6 +818,7 @@ fn record_bytecode(
     debug_symbols: Option<&Path>,
     out_dir: &Path,
     abi: Option<AbiSchema>,
+    program_source: Option<&Path>,
 ) -> Result<()> {
     let bytecode = std::fs::read(bytecode_path)
         .with_context(|| format!("failed to read bytecode file: {}", bytecode_path.display()))?;
@@ -784,7 +837,7 @@ fn record_bytecode(
     if let Some(symbols) = debug_symbols {
         let debug = ForcDebugInfo::load(symbols)?;
         eprintln!("Using debug symbols {}", symbols.display());
-        recorder.record_with_debug_info(bytecode, &debug)?;
+        recorder.record_with_debug_info(bytecode, &debug, program_source)?;
     } else {
         eprintln!(
             "warning: no forc debug symbols found next to {}; recording against a \
@@ -995,5 +1048,19 @@ mod tests {
         );
         let err = contract_dependencies(&root.path().join("a")).unwrap_err();
         assert!(err.to_string().contains("cycle"), "{err}");
+    }
+
+    /// `[project] entry` is read when present; other tables are ignored.
+    #[test]
+    fn forc_project_entry_reads_the_project_table() {
+        assert_eq!(
+            forc_project_entry("[project]\nname = \"p\"\nentry = \"start.sw\"\n"),
+            Some("start.sw".to_string())
+        );
+        assert_eq!(
+            forc_project_entry("[project]\nname = \"p\"\n\n[dependencies]\nentry = \"nope.sw\"\n"),
+            None
+        );
+        assert_eq!(forc_project_entry("[project]\nname = \"p\"\n"), None);
     }
 }
