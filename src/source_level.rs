@@ -801,10 +801,23 @@ struct PendingContractCall {
 #[derive(Debug, PartialEq)]
 struct ContractCallSite {
     contract: ContractId,
-    /// The method name the call encodes, when it is readable.
+    /// The method name the call encodes, when it is readable and has at most
+    /// `MAX_METHOD_NAME_BYTES`.
     method: Option<String>,
+    /// How a longer name is shown: its start and its length.
+    long_name: Option<String>,
     /// The decoded arguments, or why they could not be decoded.
     args: std::result::Result<Vec<(String, AbiValue)>, String>,
+}
+
+impl ContractCallSite {
+    /// The name of the call's frame.
+    fn frame_name(&self) -> String {
+        self.method
+            .clone()
+            .or_else(|| self.long_name.clone())
+            .unwrap_or_else(|| format!("<call to {:#x}>", self.contract))
+    }
 }
 
 /// The `configurable` constants of `abi`, decoded from `bytecode` (where
@@ -844,6 +857,23 @@ fn configurable_values(
         .collect()
 }
 
+/// The most bytes of a method name that is looked up. A call can give any
+/// bytes as the name, and a longer one is not read in full.
+const MAX_METHOD_NAME_BYTES: usize = 256;
+/// The bytes of a longer name that are shown.
+const LONG_NAME_SHOWN: usize = 64;
+
+/// The start of a longer name as text, without a character that is cut off at
+/// its end. `None` when it is no text a recording can hold.
+fn long_name_start(bytes: &[u8]) -> Option<&str> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    (!text.contains('\0')).then_some(text)
+}
+
 /// The most argument bytes read for one contract call.
 const MAX_CALL_ARGS_BYTES: u64 = 1 << 20;
 
@@ -867,12 +897,31 @@ fn read_contract_call<'a>(
     let word = |b: &[u8]| -> Option<u64> { Some(u64::from_be_bytes(b.try_into().ok()?)) };
     let contract = ContractId::from(<[u8; 32]>::try_from(memory(base, 32)?.as_slice()).ok()?);
     let params = memory(base + 32, 16);
-    let method = params.as_ref().and_then(|p| {
+    let name = params.as_ref().and_then(|p| {
         let method_ptr = word(&p[..8])?;
         let len = usize::try_from(word(&memory(method_ptr, 8)?)?).ok()?;
-        String::from_utf8(memory(method_ptr.checked_add(8)?, len)?).ok()
+        Some((method_ptr.checked_add(8)?, len))
     });
+    let method = name
+        .filter(|(_, len)| *len <= MAX_METHOD_NAME_BYTES)
+        .and_then(|(at, len)| String::from_utf8(memory(at, len)?).ok());
+    // Parameters of another kind of call can give a length that no memory holds.
+    let in_memory = |at: u64, len: usize| {
+        at.checked_add(len as u64)
+            .is_some_and(|end| end <= sp || (at >= hp && end <= VM_MAX_RAM))
+    };
+    let long_name = name
+        .filter(|(at, len)| *len > MAX_METHOD_NAME_BYTES && in_memory(*at, *len))
+        .and_then(|(at, len)| {
+            let start = memory(at, LONG_NAME_SHOWN)?;
+            Some(format!("{}... ({len} bytes)", long_name_start(&start)?))
+        });
     let args = (|| {
+        if long_name.is_some() {
+            return Err(format!(
+                "a method name of more than {MAX_METHOD_NAME_BYTES} bytes is not looked up"
+            ));
+        }
         let method = method.as_deref().ok_or("the method name is unreadable")?;
         let sig = signature(&contract, method)
             .ok_or_else(|| format!("no ABI signature for `{method}`"))?;
@@ -912,6 +961,7 @@ fn read_contract_call<'a>(
     Some(ContractCallSite {
         contract,
         method,
+        long_name,
         args,
     })
 }
@@ -1050,13 +1100,9 @@ impl FuelRecorder {
                     });
                     let (decl_path, decl_line) =
                         decl.unwrap_or_else(|| (entry.path.clone(), entry.line));
-                    let name = site
-                        .method
-                        .clone()
-                        .unwrap_or_else(|| format!("<call to {:#x}>", site.contract));
                     let fn_id = TraceWriter::ensure_function_id(
                         &mut writer,
-                        &name,
+                        &site.frame_name(),
                         &decl_path,
                         Line(decl_line as i64),
                     );
@@ -1657,6 +1703,117 @@ mod tests {
         assert_eq!(site.contract, ContractId::from([9; 32]));
         assert_eq!(site.method, None);
         assert!(site.args.is_err(), "{:?}", site.args);
+    }
+
+    /// The call site of a call whose method name is `len` times the letter
+    /// `a`, and the most bytes that were read from memory at once.
+    fn call_named(len: usize) -> (ContractCallSite, usize) {
+        let (sp, hp) = (0x10000u64, 0x20000u64);
+        let mut image = vec![0u8; sp as usize];
+        put(&mut image, 0x100, &[7; 32]);
+        put(&mut image, 0x120, &0x200u64.to_be_bytes());
+        put(&mut image, 0x200, &(len as u64).to_be_bytes());
+        put(&mut image, 0x208, &vec![b'a'; len]);
+        let memory = vm_memory(sp, hp, image);
+        let most = std::cell::Cell::new(0);
+        let counted = |addr: u64, len: usize| {
+            most.set(most.get().max(len));
+            memory(addr, len)
+        };
+        let site = read_contract_call(&counted, 0x100, sp, hp, |_, _| None).expect("call site");
+        (site, most.get())
+    }
+
+    /// A name that is too long to be looked up is not read in full, and is not
+    /// taken for a method.
+    #[test]
+    fn a_long_method_name_is_not_read_in_full() {
+        let (site, most) = call_named(256);
+        assert_eq!(site.method, Some("a".repeat(256)));
+        assert_eq!(most, 256);
+
+        let (site, most) = call_named(50_000);
+        assert!(most <= 256, "{most} bytes read at once");
+        assert_eq!(site.method, None);
+        assert!(site.args.is_err(), "{:?}", site.args);
+    }
+
+    /// Such a name is shown by its start and its length, and the recording
+    /// says why there are no arguments.
+    #[test]
+    fn a_long_method_name_is_shown_shortened() {
+        let (longest, _) = call_named(MAX_METHOD_NAME_BYTES);
+        assert_eq!(longest.long_name, None);
+        assert_eq!(longest.frame_name(), "a".repeat(256));
+
+        let (longer, _) = call_named(MAX_METHOD_NAME_BYTES + 1);
+        assert_eq!(longer.method, None);
+        let shown = format!("{}... (257 bytes)", "a".repeat(64));
+        assert_eq!(longer.frame_name(), shown);
+        let why = longer.args.expect_err("no arguments");
+        assert!(why.contains("more than 256 bytes"), "{why}");
+    }
+
+    /// A length that reaches past the stack or the heap is no name's, and the
+    /// call is shown by its contract, like every call without a readable name.
+    #[test]
+    fn a_name_longer_than_memory_is_no_name() {
+        let (sp, hp) = (0x10000u64, VM_MAX_RAM - 0x1000);
+        let to_stack_end = sp - 0x208;
+        let to_heap_end = VM_MAX_RAM - (hp + 8);
+        for (at, len, named) in [
+            (0x200, to_stack_end, true),
+            (0x200, to_stack_end + 1, false),
+            (0x200, VM_MAX_RAM, false),
+            (0x200, u64::MAX, false),
+            (hp, to_heap_end, true),
+            (hp, to_heap_end + 1, false),
+        ] {
+            let site = call_with_name(sp, hp, at, len, &[b'a'; 64]);
+            assert_eq!(site.long_name.is_some(), named, "{len} at {at:#x}");
+            if !named {
+                is_shown_by_its_contract(&site);
+            }
+        }
+    }
+
+    /// A call whose method name lies at `at`: its length `len`, then `start`.
+    fn call_with_name(sp: u64, hp: u64, at: u64, len: u64, start: &[u8]) -> ContractCallSite {
+        let mut image = vec![0u8; VM_MAX_RAM as usize];
+        put(&mut image, 0x100, &[7; 32]);
+        put(&mut image, 0x120, &at.to_be_bytes());
+        put(&mut image, at, &len.to_be_bytes());
+        put(&mut image, at + 8, start);
+        let memory = vm_memory(sp, hp, image);
+        read_contract_call(&memory, 0x100, sp, hp, |_, _| None).expect("call site")
+    }
+
+    fn is_shown_by_its_contract(site: &ContractCallSite) {
+        let contract = format!("<call to {:#x}>", ContractId::from([7; 32]));
+        assert_eq!(site.frame_name(), contract);
+        let why = site.args.as_ref().expect_err("no arguments");
+        assert!(why.contains("unreadable"), "{why}");
+    }
+
+    /// A longer name whose start is no text is not shown, and the call is
+    /// shown by its contract.
+    #[test]
+    fn a_call_with_a_long_name_that_is_no_text_is_shown_by_its_contract() {
+        let (sp, hp) = (0x10000u64, 0x20000u64);
+        for byte in [0xff, 0] {
+            is_shown_by_its_contract(&call_with_name(sp, hp, 0x200, 300, &[byte; 64]));
+        }
+    }
+
+    /// The start of a longer name is shown only when it is text. A character
+    /// that is cut off at its end is left out.
+    #[test]
+    fn a_long_name_is_shown_when_it_is_text() {
+        assert_eq!(long_name_start(b"name"), Some("name"));
+        assert_eq!(long_name_start("na\u{e9}".as_bytes()), Some("na\u{e9}"));
+        assert_eq!(long_name_start(b"na\xc3"), Some("na"));
+        assert_eq!(long_name_start(b"n\xffame"), None);
+        assert_eq!(long_name_start(b"n\0ame"), None);
     }
 
     /// A contract method is declared where the contract implements it, not
